@@ -1,0 +1,54 @@
+package com.wgaham.fndanmaku.di
+
+import android.content.Context
+import com.wgaham.fndanmaku.data.danmu.DanmuRepo
+import com.wgaham.fndanmaku.data.danmu.Diag
+import com.wgaham.fndanmaku.data.fnos.FnosRepo
+import com.wgaham.fndanmaku.data.store.CacheCleaner
+import com.wgaham.fndanmaku.data.store.DanmuStore
+import com.wgaham.fndanmaku.data.store.Settings
+import com.wgaham.fndanmaku.data.store.SubtitleStore
+import okhttp3.OkHttpClient
+
+/**
+ * 手工单例，无 DI 框架（docs/DEVELOPMENT.md §2）。
+ */
+object AppContainer {
+
+    private lateinit var appContext: Context
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        // 诊断日志落到 filesDir（HyperOS 上 logcat 可读窗口太小，捞不到业务日志）
+        Diag.init(appContext.filesDir)
+    }
+
+    val settings: Settings by lazy { Settings(appContext) }
+
+    /** 带 Authx 的客户端，API 与图片共用 */
+    val client: OkHttpClient by lazy { FnosRepo.defaultClient() }
+
+    val repo: FnosRepo by lazy { FnosRepo(settings, client) }
+
+    /** 字幕进度偏移（按单集存） */
+    val subtitleStore: SubtitleStore by lazy { SubtitleStore(appContext.filesDir) }
+
+    /** 弹幕本地存储（mapping.json / cache） */
+    val danmuStore: DanmuStore by lazy { DanmuStore(appContext.filesDir) }
+
+    /** E1 缓存清理：海报磁盘缓存 + 外挂字幕临时文件 + 弹幕 JSON 缓存 */
+    val cacheCleaner: CacheCleaner by lazy { CacheCleaner(appContext) }
+
+    /**
+     * 最近一次播放的条目与位置。`play/record` 是异步上报的，首页 resume 时可能查得比服务端落库早，
+     * 所以「继续观看」的顺序与进度**本地兜一层**：直接把这集顶到第一位（2026-11-01 用户反馈）。
+     */
+    @Volatile
+    var lastPlayedGuid: String = ""
+
+    @Volatile
+    var lastPlayedTs: Double = 0.0
+
+    /** 弹幕服务：独立 OkHttp（不走 Authx），鉴权只在路径 TOKEN */
+    val danmuRepo: DanmuRepo by lazy { DanmuRepo(settings, danmuStore) }
+}

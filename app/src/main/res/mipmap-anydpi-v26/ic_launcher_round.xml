@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标（Android 8+）：前景 = 肥牛卷 + 播放三角，背景 = 深炭暗红渐晕。
+     两层都是按密度生成的 PNG（见 tools/make_icon.py），不在这里加 monochrome：
+     我们没有单独做单色剪影，硬套彩色图会被系统渲染成一块纯色圆。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@mipmap/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>

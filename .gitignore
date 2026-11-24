@@ -1,0 +1,54 @@
+# ---------- 文档：仓库内不跟踪（本地保留） ----------
+# docs/ 里有协议实测记录、弹幕链路规范与 UI 截图；下面三份是协作/开发/任务文档。
+# 这些只在本机维护，不进公开仓库。逐份列出而不是用 /*.md 通配，
+# 是为了将来根目录加 README.md / CONTRIBUTING.md 时不用再改规则。
+/docs/
+/AGENTS.md
+/DEVELOPMENT.md
+/TASKS.md
+
+# ---------- Gradle / 构建产物 ----------
+.gradle/
+.kotlin/
+/build
+*.apk
+*.aab
+output-metadata.json
+
+# ---------- 本机配置（SDK 路径 + 签名密码） ----------
+local.properties
+
+# ---------- 签名密钥，绝不提交 ----------
+*.keystore
+*.jks
+*.p12
+*.pem
+signing.properties
+keystore.properties
+
+# ---------- IDE / 系统 ----------
+.idea/
+.vscode/
+.fleet/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 日志 / 崩溃 / 临时残留 ----------
+*.log
+*.hprof
+hs_err_pid*
+*.bak
+*.orig
+*.rej
+*~
+
+# ---------- 协议探针：本地配置含明文密码，抓取输出别提交 ----------
+tools/*.local.json
+tools/out/
+__pycache__/
+*.pyc
+
+# ---------- 仓库内部协作数据 ----------
+.workbuddy/

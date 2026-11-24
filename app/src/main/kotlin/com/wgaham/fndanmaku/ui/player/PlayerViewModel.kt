@@ -1,0 +1,1003 @@
+package com.wgaham.fndanmaku.ui.player
+
+import android.content.Context
+import android.graphics.Paint
+import android.graphics.Typeface
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.wgaham.fndanmaku.danmaku.DanmakuEntry
+import com.wgaham.fndanmaku.danmaku.DanmakuPlanner
+import com.wgaham.fndanmaku.danmaku.DanmakuStyle
+import com.wgaham.fndanmaku.data.danmu.AnimeItem
+import com.wgaham.fndanmaku.data.danmu.BangumiEpisode
+import com.wgaham.fndanmaku.data.danmu.DanmuMapping
+import com.wgaham.fndanmaku.data.danmu.DanmuRepo
+import com.wgaham.fndanmaku.data.danmu.DanmakuItem
+import com.wgaham.fndanmaku.data.store.DanmuPrefs
+import com.wgaham.fndanmaku.data.store.PlayPrefs
+import com.wgaham.fndanmaku.data.store.Settings
+import com.wgaham.fndanmaku.data.store.SubPrefs
+import com.wgaham.fndanmaku.data.store.SubtitleStore
+import com.wgaham.fndanmaku.data.fnos.FnosRepo
+import com.wgaham.fndanmaku.data.fnos.PlayInfo
+import com.wgaham.fndanmaku.data.fnos.PlayListItem
+import com.wgaham.fndanmaku.data.fnos.SubtitleStream
+import com.wgaham.fndanmaku.player.MpvController
+import com.wgaham.fndanmaku.player.MpvTrack
+import com.wgaham.fndanmaku.player.StatSection
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.roundToInt
+
+data class PlayerUiState(
+    val loading: Boolean = true,
+    val error: String? = null,
+    val position: Float = 0f,
+    val duration: Float = 0f,
+    val paused: Boolean = true,
+    val ended: Boolean = false,
+    val speed: Float = 1f,
+    val tracks: List<MpvTrack> = emptyList(),
+    /** 顶部标题：番剧名 · 第 N 集 · 单集标题（电影只有标题） */
+    val title: String = "",
+    /** 番剧名（选集浮窗的标题），电影时为空 */
+    val seriesTitle: String = "",
+    /** 本季选集（选集抽屉 / 下一集用）；电影或拿不到季时为空 */
+    val episodes: List<PlayListItem> = emptyList(),
+    /** 当前集在 episodes 里的下标，-1 表示没找到 */
+    val currentIndex: Int = -1,
+    /** 弹幕匹配结果：0 表示未匹配 */
+    val danmuEpisodeId: Int = 0,
+    /** 弹幕面板里显示的一行说明（命中来源 / 条数 / 失败原因） */
+    val danmuStatus: String = "",
+    /** 已经有可用映射（未匹配时面板会露出「手动匹配」入口） */
+    val danmuMatched: Boolean = false,
+    val danmuLoading: Boolean = false,
+    /** 弹幕开关：关 = secondary-sid 置 0，不重转 */
+    val danmuEnabled: Boolean = true,
+    /** 当前生效的时间轴偏移（match 的 shift + 手动校准），>0 表示弹幕整体延后 */
+    val danmuShift: Float = 0f,
+    val danmuFontSize: Int = 48,
+    val danmuOpacity: Float = 1f,
+    /** 顶部固定弹幕开关 */
+    val danmuTop: Boolean = true,
+    /** 底部固定弹幕开关 */
+    val danmuBottom: Boolean = true,
+    val danmuArea: Float = 1f,
+    val danmuDensity: Int = 30,
+    /** 排好位置的弹幕（自绘层直接消费），样式/校准变了就整个换掉 */
+    val danmuPlan: List<DanmakuEntry> = emptyList(),
+    /** 外挂字幕状态行（字幕面板顶部显示）：载入中 / 已加载几条 / 失败 */
+    val subtitleNote: String = "",
+    /** 字幕字号倍率，1.0 = 原样（全局偏好，mpv `sub-scale`，SRT/ASS 都生效） */
+    val subScale: Float = 1f,
+    /** 字幕纵向位置，100 = 原位置（只对纯文本字幕有效，ASS 由脚本定位） */
+    val subPos: Float = 100f,
+    /** 本集字幕时间偏移（秒，正数 = 字幕延后），按单集存 */
+    val subDelay: Float = 0f,
+    /** >0 = 正在自动连播倒计时（C6），值就是剩余秒数；0 = 没有倒计时 */
+    val autoNextIn: Int = 0,
+    /** 非 null = 手动匹配浮层打开（D3） */
+    val manual: DanmuManualState? = null,
+    /** 自动连播开关（E1 播放偏好）：关掉后播完停在最后一帧 */
+    val autoNextEnabled: Boolean = true,
+    /**
+     * >0 = 本次起播是从这个秒数续播的，左下角「继续播放 / 从头开始」提示卡正在显示；
+     * 0 = 不显示（没有断点、已经在片头、用户点了「从头开始」或 3s 到了自动收）
+     */
+    val resumeFrom: Float = 0f,
+) {
+    val hasNext: Boolean get() = currentIndex in 0 until episodes.size - 1
+}
+
+/** 手动匹配浮层的状态：搜番剧 → 选番剧 → 选集 */
+data class DanmuManualState(
+    val keyword: String = "",
+    val searching: Boolean = false,
+    val animes: List<AnimeItem> = emptyList(),
+    val selected: AnimeItem? = null,
+    val episodes: List<BangumiEpisode> = emptyList(),
+    val loadingEpisodes: Boolean = false,
+    val error: String? = null,
+)
+
+class PlayerViewModel(
+    private val appContext: Context,
+    private val repo: FnosRepo,
+    private val danmuRepo: DanmuRepo,
+    private val settings: Settings,
+    private val subtitleStore: SubtitleStore,
+    private val controller: MpvController,
+    initialItemGuid: String,
+) : ViewModel() {
+
+    private val _state = MutableStateFlow(PlayerUiState())
+    val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    /** 换集后当前播放的条目 guid（选集/下一集会改它），上报也用它 */
+    private var itemGuid: String = initialItemGuid
+    private var playInfo: PlayInfo? = null
+    private var reportJob: Job? = null
+    private var prepareJob: Job? = null
+    private var danmuJob: Job? = null
+    private var autoNextJob: Job? = null
+    private var subtitleJob: Job? = null
+
+    // ---- 弹幕运行时状态（不放进 UI state，改一次重转一次） ----
+    private var prefs = DanmuPrefs()
+    private var danmuItems: List<DanmakuItem> = emptyList()
+    /** match 给的初始偏移 */
+    private var baseShift = 0.0
+    /** 用户 ±0.5s 的校准，**按单集**持久化（2026-11-01 用户要求：不复用到整季） */
+    private var shiftOverride = 0.0
+    private var lastFileName = ""
+
+    /** 当前集的刮削季号/集号，只用来在弹幕面板里显示"匹配的是第几季第几集"（2026-11-05） */
+    private var curSeasonNumber = 0
+    private var curEpisodeNumber = 0
+
+    /** 起播时 stream 返回的文件字节数，播放信息浮窗兜底用（mpv 的 file-size 某些源拿不到） */
+    private var lastFileSize = 0L
+
+    /** 假 EOF（断流）恢复次数，成功播放后清零，见 [recoverFromStall] */
+    private var stallRecoveries = 0
+
+    /**
+     * 弹幕文字宽度测量（2026-11-17）。
+     *
+     * 之前 `DanmakuPlanner.plan` 用默认的 `estimateWidth`（ASCII 0.55em / CJK 1em）估算，
+     * 而 `DanmakuView` 是拿思源黑体真画出来的：估算偏大或偏小时，**入轨判定与滚动速度
+     * 都按错的宽度算**，密集处会叠字、稀疏处又会留一大截白。
+     *
+     * 字体必须和渲染层同一份（[DanmakuStyle.FONT_FILE_RELATIVE]），否则等于白量。
+     * 文件读不到就退回系统默认字体——那种情况下 `DanmakuView` 也退回了同一个，两边仍然一致。
+     */
+    private val measurePaint: Paint by lazy {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val f = File(appContext.filesDir, DanmakuStyle.FONT_FILE_RELATIVE)
+            typeface = if (f.exists()) {
+                runCatching { Typeface.createFromFile(f) }.getOrDefault(Typeface.DEFAULT)
+            } else {
+                Typeface.DEFAULT
+            }
+        }
+    }
+
+    /** `Paint` 不是线程安全的，而 `replan()` 跑在 `Dispatchers.Default` 上，这里串行化 */
+    private fun measureDanmakuText(text: String, fontSize: Int): Float =
+        synchronized(measurePaint) {
+            val size = fontSize.toFloat()
+            if (measurePaint.textSize != size) measurePaint.textSize = size
+            measurePaint.measureText(text)
+        }
+
+    /** 播放信息浮窗的数据源：全部实时从 mpv 属性读，UI 不碰 MPVLib */
+    fun stats(): List<StatSection> = controller.stats(lastFileSize)
+
+    init {
+        controller.startPolling(viewModelScope)
+        viewModelScope.launch {
+            controller.position.collect { v -> _state.update { it.copy(position = v) } }
+        }
+        viewModelScope.launch {
+            controller.duration.collect { v -> _state.update { it.copy(duration = v) } }
+        }
+        viewModelScope.launch {
+            controller.paused.collect { v -> _state.update { it.copy(paused = v) } }
+        }
+        viewModelScope.launch {
+            controller.ended.collect { v ->
+                _state.update { it.copy(ended = v) }
+                if (v) {
+                    onEnded()
+                } else {
+                    // 真正恢复播放（或换集）时把断流重试计数清零
+                    stallRecoveries = 0
+                    cancelAutoNext()
+                }
+            }
+        }
+        viewModelScope.launch {
+            controller.tracks.collect { v -> _state.update { it.copy(tracks = v) } }
+        }
+        viewModelScope.launch {
+            prefs = danmuRepo.prefs().let { p ->
+                // 老版本把默认字号存成 72 了，这里一次性迁回 48（用户之后自己调的值不受影响）
+                if (p.prefsVersion < 1) p.copy(prefsVersion = 1, fontSize = 48).also { danmuRepo.setPrefs(it) } else p
+            }
+            _state.update {
+                it.copy(
+                    danmuEnabled = prefs.enabled,
+                    danmuFontSize = prefs.fontSize,
+                    danmuOpacity = prefs.opacity,
+                    danmuTop = prefs.topEnabled,
+                    danmuBottom = prefs.bottomEnabled,
+                    danmuArea = prefs.areaRatio,
+                    danmuDensity = prefs.density,
+                )
+            }
+            loadSubPrefs()
+            // E1 播放偏好：默认倍速作起播初值，自动连播开关决定播完是否倒计时
+            val play = runCatching { settings.playPrefs() }.getOrDefault(PlayPrefs())
+            _state.update { it.copy(speed = play.defaultSpeed, autoNextEnabled = play.autoNext) }
+            prepare()
+        }
+    }
+
+    /** 字幕字号/位置是全局偏好，起播前读一次即可（改的时候即时推给 mpv） */
+    private suspend fun loadSubPrefs() {
+        val p = runCatching { settings.subPrefs() }.getOrDefault(SubPrefs())
+        _state.update { it.copy(subScale = p.fontScale, subPos = p.pos) }
+    }
+
+    /**
+     * 起播 / 换集共用的一套流程（DEVELOPMENT.md §4）：
+     * play/info → stream → 直链起播 → 上报定时器 → 拉本季选集 → 弹幕匹配。
+     * 换集时上次的弹幕轨会被 loadfile replace 一并清掉，这里只把状态复位。
+     */
+    private fun prepare() {
+        prepareJob?.cancel()
+        reportJob?.cancel()
+        subtitleJob?.cancel()
+        // 换集必须把片尾倒计时一起停掉（2026-11-17）：倒计时期间用户手动点「下一集」时，
+        // 旧 job 还在 delay 里跑，5 秒后照样调 next() —— 那时 currentIndex 已经换成新集，
+        // 会再往下跳一集。UI 上 autoNextIn 已经被下面的 copy 清成 0，看不出它还在后台跑。
+        autoNextJob?.cancel()
+        autoNextJob = null
+        stallRecoveries = 0
+        _state.update {
+            it.copy(
+                loading = true,
+                error = null,
+                position = 0f,
+                duration = 0f,
+                ended = false,
+                danmuEpisodeId = 0,
+                danmuStatus = "",
+                danmuMatched = false,
+                danmuPlan = emptyList(),
+                autoNextIn = 0,
+                subtitleNote = "",
+                resumeFrom = 0f,
+            )
+        }
+        prepareJob = viewModelScope.launch {
+            try {
+                val guid = itemGuid
+                val info = repo.playInfo(guid)
+                playInfo = info
+                // 取流拿轨道信息与真实文件名（弹幕自动匹配要用 file_stream.file_name）
+                val streamResult = runCatching { repo.stream(info.media_guid) }
+                val stream = streamResult.getOrNull()
+                val url = repo.mediaUrl(info.media_guid)
+                    ?: throw IllegalStateException("没有可用的播放地址")
+                controller.play(url, repo.mediaHeaders(url), info.ts)
+                controller.setSpeed(_state.value.speed)
+                applySubtitleStyle()
+                // 续播提示（2026-11-09）：每次起播都按**这一集自己**的断点判断，页内换集/下一集
+                // 只要服务端推了进度也照样提示（2026-11-09 用户明确要求）。
+                // 门槛与 MpvController.play() 里 pendingSeek 的判定一致（>1s 才算真断点），
+                // 不一致的话会出现「提示卡说从 0.4s 继续」但这种断点其实根本没 seek。
+                val resumeFrom = if (info.ts > RESUME_MIN_SEC) info.ts.toFloat() else 0f
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        duration = info.duration.toFloat(),
+                        title = titleOf(info),
+                        seriesTitle = info.item.tv_title.ifBlank { if (info.item.episode_number > 0) info.item.title else "" },
+                        resumeFrom = resumeFrom,
+                    )
+                }
+                loadEpisodes(info, guid)
+                startReporting()
+                loadExternalSubtitles(guid, stream?.subtitle_streams.orEmpty())
+                lastFileName = stream?.file_stream?.file_name.orEmpty()
+                lastFileSize = stream?.file_stream?.size ?: 0L
+                loadDanmu(guid, info)
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = e.message ?: "起播失败") }
+            }
+        }
+    }
+
+    /** 选集浮窗点某一集 */
+    fun playEpisode(guid: String) {
+        if (guid == itemGuid) return
+        viewModelScope.launch {
+            // 换集前先把上一集的进度补报掉，否则服务端停在 15s 前的位置
+            reportNow()
+            itemGuid = guid
+            prepare()
+        }
+    }
+
+    /** 底部「下一集」：没有下一集时 UI 会禁用，这里也再挡一次 */
+    fun next() {
+        val s = _state.value
+        val nextItem = s.episodes.getOrNull(s.currentIndex + 1) ?: return
+        playEpisode(nextItem.guid)
+    }
+
+    // ---------- C6 自动连播 ----------
+
+    /** 播完一集：停在最后一帧（mpv keep-open），并起倒计时 */
+    private fun onEnded() {
+        val s = _state.value
+        // 假 EOF（2026-11-24 用户实测）：暂停较久后继续播放，偶尔在视频没放完时弹「下一集」。
+        // 根因：mpv 的 `eof-reached` = video/audio 都 `STATUS_EOF`，跟 position/duration 无关；
+        // 暂停时缓存补满即停读，HTTP 长连接空闲，超过 nginx keepalive / NAT 会话时间后被对端回收，
+        // 恢复播放时 demux 读到断流，mpv 把"流读完"当文件结束。
+        // 判据：位置离片尾还远 → 不是真播完，低层 seek 一次（会关旧连接、重发 Range 请求）。
+        if (s.duration > 0f && s.position < s.duration - EOF_TOLERANCE_SEC) {
+            recoverFromStall(s.position)
+            return
+        }
+        // eof 时 mpv 的 pause 仍是 false，界面会显示成"暂停"图标；这里统一置成暂停态
+        controller.setPaused(true)
+        startAutoNext()
+    }
+
+    /**
+     * 断流恢复：seek 到断流位置让 mpv 重新建连接。
+     *
+     * 连续 [MAX_STALL_RECOVERIES] 次都救不回来就停在原地（保持暂停），不再弹下一集、也不提示——
+     * 用户拖一下进度条同样会触发新的 seek，等于手动重连。
+     * 成功（`eof-reached` 变回 false）时计数在 collect 的 else 分支清零。
+     */
+    private fun recoverFromStall(position: Float) {
+        if (stallRecoveries >= MAX_STALL_RECOVERIES) {
+            controller.setPaused(true)
+            return
+        }
+        stallRecoveries++
+        // 顺手清掉 UI 的结束态，否则 [togglePlay] 会把「解除暂停」当成"重播"，seek 回 0
+        _state.update { it.copy(ended = false) }
+        controller.seekTo(position.toDouble())
+        controller.setPaused(false)
+    }
+
+    /** 有下一集才倒计时；电影 / 最后一集 / 关掉自动连播时什么都不做 */
+    private fun startAutoNext() {
+        autoNextJob?.cancel()
+        if (!_state.value.autoNextEnabled) return
+        if (!_state.value.hasNext) return
+        autoNextJob = viewModelScope.launch {
+            for (sec in AUTO_NEXT_SECONDS downTo 1) {
+                _state.update { it.copy(autoNextIn = sec) }
+                delay(1_000)
+            }
+            _state.update { it.copy(autoNextIn = 0) }
+            next()
+        }
+    }
+
+    /** 倒计时取消：只停倒计时，画面停在片尾不动 */
+    fun cancelAutoNext() {
+        autoNextJob?.cancel()
+        autoNextJob = null
+        _state.update { it.copy(autoNextIn = 0) }
+    }
+
+    /** play/info.parent_guid 实测是**季** guid，用它调 episode/list 拿回本季全部集（2026-11-01 探针验证） */
+    private fun loadEpisodes(info: PlayInfo, guid: String) {
+        if (info.parent_guid.isBlank()) {
+            _state.update { it.copy(episodes = emptyList(), currentIndex = -1) }
+            return
+        }
+        viewModelScope.launch {
+            val list = runCatching { repo.episodes(info.parent_guid) }
+                .getOrDefault(emptyList())
+                .sortedBy { it.episode_number }
+            val index = list.indexOfFirst { it.guid == guid }
+            _state.update { it.copy(episodes = list, currentIndex = index) }
+        }
+    }
+
+    /**
+     * 外挂字幕（2026-11-02）：`stream.subtitle_streams[]` 里 `is_external == 1` 的就是外挂字幕，
+     * 用 `GET /subtitle/dl/{guid}` 下到 cacheDir，再交给 mpv `sub-add`。
+     *
+     * 为什么不让 mpv 自己拉 URL：Authx 是「一次请求一个签名」（sign 里含 path），mpv 手里那份
+     * 是给 `media/range` 签的，拿去请求 `subtitle/dl` 必然校验失败（2026-11-02 实测确认）。
+     *
+     * 挂上之后它就跟内嵌字幕一样是普通字幕轨：面板里按 `sid` 切换，
+     * `sub-add` 时给的 title 就是面板里显示的名字（服务端给的 title 只有 jpsc/jptc 这种短码）。
+     */
+    private fun loadExternalSubtitles(forGuid: String, subs: List<SubtitleStream>) {
+        val externals = subs.filter { it.is_external == 1 && it.guid.isNotBlank() }
+        if (externals.isNotEmpty()) _state.update { it.copy(subtitleNote = "外挂字幕载入中…") }
+        subtitleJob = viewModelScope.launch {
+            // 先等 mpv 出时长（= 文件已 loaded、track-list 就绪），再按「简体优先」选一次内嵌轨。
+            // 外挂字幕还要下载，不能让用户先对着日文默认轨看几秒（2026-11-11）。
+            withContext(Dispatchers.IO) {
+                // sub-add 必须晚于 loadfile：replace 会把先挂上的字幕轨一起清掉（2026-11-02）
+                withTimeoutOrNull(SUBTITLE_LOAD_TIMEOUT_MS) {
+                    while (controller.duration.value <= 0f) delay(100)
+                }
+                delay(AUTO_SUB_GRACE_MS)
+            }
+            if (forGuid != itemGuid) return@launch
+            controller.selectPreferredSubtitle()
+            if (externals.isEmpty()) return@launch
+
+            val loaded = withContext(Dispatchers.IO) {
+                val root = File(appContext.cacheDir, EXT_SUB_DIR)
+                val dir = File(root, forGuid)
+                runCatching { dir.mkdirs() }
+                // 只留当前这集：每条字幕几十 KB，换集不清会一直堆
+                runCatching { root.listFiles()?.filter { it != dir }?.forEach { it.deleteRecursively() } }
+
+                var count = 0
+                for ((index, sub) in externals.withIndex()) {
+                    if (forGuid != itemGuid) return@withContext 0   // 已经换集，整批作废
+                    val bytes = runCatching { repo.subtitleBytes(sub.guid) }.getOrNull()
+                    if (bytes == null || bytes.isEmpty()) continue
+                    val file = File(dir, "${index}_${safeFileName(sub.title)}.${subExt(sub.codec_name)}")
+                    if (runCatching { file.writeBytes(bytes) }.isFailure) continue
+                    // 一律 `auto`：选哪条交给下面的 selectPreferredSubtitle 统一决定。
+                    // 原实现把「第一条挂上的外挂」强制选中，会盖掉内嵌的简体轨（2026-11-11 改）
+                    controller.addSubtitle(file.absolutePath, subtitleLabel(sub), select = false)
+                    count++
+                }
+                count
+            }
+            if (forGuid != itemGuid) return@launch
+            // 新挂上的轨要一拍才进 track-list，等它注册完再评估一次：
+            // 外挂若是 jpsc / 简日，会顶掉内嵌的日文轨
+            delay(AUTO_SUB_GRACE_MS)
+            controller.selectPreferredSubtitle()
+            _state.update {
+                it.copy(
+                    subtitleNote = when {
+                        loaded == 0 -> "外挂字幕下载失败"
+                        loaded < externals.size -> "外挂字幕 $loaded/${externals.size} 条（部分失败）"
+                        else -> "外挂字幕 $loaded 条"
+                    }
+                )
+            }
+        }
+    }
+
+    /** 面板里显示的名字：`外挂 · jpsc · jptc`（title 与 language 相同就只留一个） */
+    private fun subtitleLabel(s: SubtitleStream): String {
+        var title = s.title.trim().ifBlank { "外挂字幕" }
+        for (ext in listOf(".srt", ".ass", ".ssa", ".vtt")) {
+            if (title.endsWith(ext, ignoreCase = true)) {
+                title = title.dropLast(ext.length)
+                break
+            }
+        }
+        val lang = s.language.trim()
+        return if (lang.isNotEmpty() && !title.contains(lang)) "外挂 · $title · $lang" else "外挂 · $title"
+    }
+
+    /** 缓存文件扩展名：mpv 会按内容嗅探，这里只是给个正确的提示 */
+    private fun subExt(codec: String): String = when (codec.lowercase()) {
+        "ass", "ssa" -> "ass"
+        "webvtt", "vtt" -> "vtt"
+        else -> "srt"
+    }
+
+    private fun safeFileName(title: String): String =
+        title.filterNot { it in "/\\:*?\"<>|" }.take(24).ifBlank { "sub" }
+
+    /**
+     * 顶部标题：`番剧名 · 第 N 集 · 单集标题`，电影只有片名。
+     *
+     * ⚠️ 第 3 项必须和**第 1 项实际取到的值**比，不能和 `tv_title` 比（2026-11-19 修）：
+     * 电影、以及不少剧集的 `tv_title` 是空串（实测 `play/info` 里「焚城」是 title='焚城' / tv_title='' / episode=0），
+     * 第 1 项会 fallback 成 `title`，而 `title != ""` 恒成立，于是拼出「焚城 · 焚城」。
+     */
+    private fun titleOf(info: PlayInfo): String {
+        val brief = info.item
+        val main = brief.tv_title.ifBlank { brief.title }
+        return listOfNotNull(
+            main.takeIf { it.isNotBlank() },
+            brief.episode_number.takeIf { it > 0 }?.let { "第 $it 集" },
+            brief.title.takeIf { it.isNotBlank() && it != main },
+        ).joinToString(" · ")
+    }
+
+    fun togglePlay() {
+        controller.togglePause()
+        if (_state.value.ended) {
+            controller.seekTo(0.0)
+            controller.setPaused(false)
+        }
+    }
+
+    fun seekTo(sec: Float) {
+        controller.seekTo(sec.toDouble())
+    }
+
+    /** 续播提示卡到点自动收（3s 计时在 UI 侧，见 PlayerScreen） */
+    fun dismissResumeHint() {
+        if (_state.value.resumeFrom <= 0f) return
+        _state.update { it.copy(resumeFrom = 0f) }
+    }
+
+    /**
+     * 续播提示卡点「从头开始」：回到 0 秒。
+     * `seekTo` 会顺手把 pendingSeek 清掉（MpvController 里），所以不会下一秒又被拉回断点。
+     */
+    fun restartFromStart() {
+        controller.seekTo(0.0)
+        _state.update { it.copy(resumeFrom = 0f) }
+    }
+
+    fun setSpeed(speed: Float) {
+        controller.setSpeed(speed)
+        _state.update { it.copy(speed = speed) }
+    }
+
+    /**
+     * 把字号/位置/偏移推给 mpv。
+     * mpv 的这几项是运行时属性，跨 loadfile 保留；但**偏移按单集存**，所以每集起播都要重设一次，
+     * 否则切到下一集会沿用上一集的偏移。
+     */
+    private suspend fun applySubtitleStyle() {
+        val s = _state.value
+        controller.setSubScale(s.subScale)
+        controller.setSubPos(s.subPos)
+        val delay = runCatching { withContext(Dispatchers.IO) { subtitleStore.delay(itemGuid) } }
+            .getOrDefault(0.0)
+        controller.setSubDelay(delay)
+        _state.update { it.copy(subDelay = delay.toFloat()) }
+    }
+
+    /** 字号倍率 ±（0.5–2.0）。SRT 与 ASS 都生效：ASS 只能整体缩放，样式/定位保持脚本原样 */
+    fun adjustSubScale(delta: Float) {
+        val v = ((_state.value.subScale + delta).coerceIn(SUB_SCALE_MIN, SUB_SCALE_MAX) * 10f).roundToInt() / 10f
+        controller.setSubScale(v)
+        _state.update { it.copy(subScale = v) }
+        saveSubPrefs()
+    }
+
+    /** 纵向位置 ±（80–120，100 = 原位置）。只对纯文本字幕有效，ASS 由脚本定位 */
+    fun adjustSubPos(delta: Float) {
+        val v = (_state.value.subPos + delta).coerceIn(SUB_POS_MIN, SUB_POS_MAX)
+        controller.setSubPos(v)
+        _state.update { it.copy(subPos = v) }
+        saveSubPrefs()
+    }
+
+    /** 本集字幕偏移 ±（正数 = 字幕延后） */
+    fun adjustSubDelay(delta: Float) = setSubDelay(_state.value.subDelay + delta)
+
+    fun resetSubDelay() = setSubDelay(0f)
+
+    private fun setSubDelay(value: Float) {
+        val v = value.coerceIn(SUB_DELAY_MIN, SUB_DELAY_MAX)
+        controller.setSubDelay(v.toDouble())
+        _state.update { it.copy(subDelay = v) }
+        val guid = itemGuid
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { subtitleStore.putDelay(guid, v.toDouble()) } }
+        }
+    }
+
+    private fun saveSubPrefs() {
+        val p = SubPrefs(_state.value.subScale, _state.value.subPos)
+        viewModelScope.launch { runCatching { settings.setSubPrefs(p) } }
+    }
+
+    fun selectAudio(id: Int) = controller.selectAudio(id)
+
+    fun selectSubtitle(id: Int) = controller.selectSubtitle(id)
+
+    /** 首次 10s，之后每 15s（docs/fnos-protocol.md §5 ④） */
+    private fun startReporting() {
+        reportJob?.cancel()
+        reportJob = viewModelScope.launch {
+            delay(10_000)
+            while (isActive) {
+                reportNow()
+                delay(15_000)
+            }
+        }
+    }
+
+
+    /**
+     * 弹幕主流程（DEV §4）：自动匹配 → 拉弹幕 → 转 ASS → 挂第二字幕轨。
+     * 候选顺序按实测（docs/danmu-api.md §2）：拼接名 → 真实文件名 → 标题。
+     * 任何一步失败都只更新面板里的说明，不阻塞播放（D7）。
+     */
+    private fun loadDanmu(guid: String, info: PlayInfo) {
+        danmuJob?.cancel()
+        danmuJob = viewModelScope.launch {
+            // 全局关掉时起播不拉取；但用户在**本次播放**里手动打开过显示开关（danmuEnabled=true），
+            // 就照拉照显示，只是不写回全局（2026-11-11 用户要求）
+            if (!prefs.enabled && !_state.value.danmuEnabled) {
+                _state.update { it.copy(danmuEnabled = false, danmuStatus = "弹幕已在设置中关闭") }
+                return@launch
+            }
+            _state.update { it.copy(danmuLoading = true, danmuStatus = "匹配中…", danmuMatched = false) }
+            val brief = info.item
+            val episode = brief.episode_number
+            curSeasonNumber = brief.season_number
+            curEpisodeNumber = episode
+            val matchTitle = brief.tv_title.ifBlank { brief.title }
+            val candidates = buildList {
+                if (brief.tv_title.isNotBlank() && episode > 0) {
+                    add("拼接名" to "%s S%02dE%02d".format(brief.tv_title, brief.season_number, episode))
+                }
+                if (lastFileName.isNotBlank()) add("真实文件名" to lastFileName)
+                if (matchTitle.isNotBlank()) add("标题" to matchTitle)
+            }
+
+            val season = info.parent_guid.ifBlank { guid }
+            val outcome = runCatching {
+                // tvTitle/season_number 给"原生匹配"用（danmu_api 没配时靠它搜弹弹play）
+                danmuRepo.resolve(
+                    fnosKey = guid,
+                    seasonKey = season,
+                    episodeNumber = episode,
+                    candidates = candidates,
+                    tvTitle = matchTitle,
+                    seasonNumber = brief.season_number,
+                    localEpisodeCount = _state.value.episodes.size,
+                )
+            }.getOrElse { e ->
+                _state.update { it.copy(danmuLoading = false, danmuStatus = "匹配异常：${e.message}") }
+                return@launch
+            }
+            val mapping = outcome.mapping
+            if (mapping == null) {
+                danmuItems = emptyList()
+                _state.update {
+                    it.copy(
+                        danmuLoading = false,
+                        danmuMatched = false,
+                        // 关键：把上一集的计划清掉，否则换集后会继续飘上一集的弹幕
+                        danmuPlan = emptyList(),
+                        danmuStatus = if (outcome.noSource) {
+                            "弹幕源都关了（设置 → 弹幕来源）"
+                        } else {
+                            "未匹配到弹幕，可手动搜索"
+                        },
+                    )
+                }
+                return@launch
+            }
+            // 换集后旧集的匹配可能才回来，别把上一集的弹幕挂到这一集上
+            if (guid != itemGuid) return@launch
+
+            baseShift = mapping.shiftSec
+            // 本地映射表走 IO（首次访问要读文件，见 DanmuStore 的内存镜像说明）
+            shiftOverride = withContext(Dispatchers.IO) { danmuRepo.shiftOverride(guid) }
+            _state.update { it.copy(danmuEpisodeId = mapping.episodeId, danmuMatched = true) }
+
+            danmuItems = runCatching { danmuRepo.comments(mapping.episodeId) }.getOrDefault(emptyList())
+            if (danmuItems.isEmpty()) {
+                _state.update {
+                    it.copy(danmuLoading = false, danmuStatus = "弹幕为空或拉取失败（可重试）")
+                }
+                return@launch
+            }
+            replan(mapping, outcome, forGuid = guid)
+        }
+    }
+
+    /**
+     * 用当前 items + 样式 + 校准重算一遍弹幕计划（改样式、改校准都走这里）。
+     * 纯 CPU 计算，不落文件、不碰 mpv，比 ASS 时代省掉"写文件 + sub-add + 换轨"三步。
+     */
+    private suspend fun replan(
+        mapping: DanmuMapping,
+        outcome: DanmuRepo.ResolveOutcome? = null,
+        forGuid: String = itemGuid,
+    ) {
+        val shift = baseShift + shiftOverride
+        val result = withContext(Dispatchers.Default) {
+            DanmakuPlanner.plan(
+                items = danmuItems,
+                fontSize = prefs.fontSize,
+                areaRatio = prefs.areaRatio,
+                density = prefs.density,
+                shiftSec = shift,
+                showTop = prefs.topEnabled,
+                showBottom = prefs.bottomEnabled,
+                // 真实字体度量：宽度直接决定入轨判定和滚动速度，不要用估算（见 measurePaint）
+                measure = ::measureDanmakuText,
+            )
+        }
+        // 计算期间用户可能已经换集，这一份结果就作废（纯 CPU 计算不响应 cancel，只能在这里挡）
+        if (forGuid != itemGuid) return
+        val from = when {
+            mapping.matchedBy == "手动" -> "手动匹配"
+            mapping.matchedBy == "手动·季映射" -> "手动匹配（本季）"
+            outcome?.fromCache == true -> "缓存映射"
+            else -> mapping.matchedBy
+        }
+        _state.update {
+            it.copy(
+                danmuLoading = false,
+                danmuMatched = true,
+                danmuPlan = result.entries,
+                danmuShift = shift.toFloat(),
+                danmuStatus = matchInfoText(mapping, from, result.emitted),
+            )
+        }
+    }
+
+    /**
+     * 弹幕面板里那段说明（2026-11-05 用户要求改版）：
+     *
+     * ```
+     * 第1季 第3集 · 剧名搜索
+     * 冰菓 / 第3话 手作事件
+     * 显示 2381 条
+     * ```
+     *
+     * 第一行是飞牛刮削的季/集（+ 命中来源），第二行是**弹弹play 返回的剧名与集名**，
+     * 第三行是**实际渲染出来的条数**（拉取条数 − 轨道排不下被丢弃的）。
+     * 不显示丢弃数和规划耗时：那些是性能指标，排查"挂错番/挂错集"时没用。
+     */
+    private fun matchInfoText(mapping: DanmuMapping, from: String, shown: Int): String {
+        val seasonEp = buildString {
+            if (curSeasonNumber > 0) append("第${curSeasonNumber}季 ")
+            if (curEpisodeNumber > 0) append("第${curEpisodeNumber}集")
+            if (isNotEmpty() && from.isNotBlank()) append(" · $from")
+        }.ifBlank { from }
+        val titles = listOf(mapping.animeTitle, mapping.episodeTitle)
+            .filter { it.isNotBlank() }
+            .joinToString(" / ")
+        val count = if (shown > 0) "显示 $shown 条" else ""
+        return listOf(seasonEp, titles, count).filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    // ---------- 播放页弹幕面板的动作（D6 / D7 / 设置） ----------
+
+    fun retryDanmu() {
+        val info = playInfo ?: return
+        loadDanmu(itemGuid, info)
+    }
+
+    /**
+     * 弹幕显示开关（2026-11-11 改）：**只管本次播放**——只改 UI 状态，不写全局偏好。
+     *
+     * - 不动 `danmuStatus`：反复拨动不会把匹配结果的说明文字冲掉（原来会变成"本次播放已隐藏弹幕"）
+     * - 全局关着也能打开：打开后按本次会话拉取并展示（[loadDanmu] 的守卫认这个开关），
+     *   但**不写回** DataStore，退出播放页重进仍按设置页的全局开关
+     */
+    fun setDanmuEnabled(enabled: Boolean) {
+        _state.update { it.copy(danmuEnabled = enabled) }
+        if (enabled && _state.value.danmuPlan.isEmpty()) retryDanmu()
+    }
+
+    /** ±0.5s 校准：写回本集，并重算一次计划（几十 ms） */
+    fun adjustShift(delta: Float) {
+        shiftOverride += delta.toDouble()
+        val guid = itemGuid
+        viewModelScope.launch {
+            val mapping = withContext(Dispatchers.IO) {
+                danmuRepo.putShiftOverride(guid, shiftOverride)
+                danmuRepo.mapping(guid)
+            }
+            if (mapping != null) replan(mapping, forGuid = guid)
+        }
+    }
+
+    fun resetShift() {
+        if (shiftOverride == 0.0) return
+        shiftOverride = 0.0
+        val guid = itemGuid
+        viewModelScope.launch {
+            val mapping = withContext(Dispatchers.IO) {
+                danmuRepo.putShiftOverride(guid, 0.0)
+                danmuRepo.mapping(guid)
+            }
+            if (mapping != null) replan(mapping, forGuid = guid)
+        }
+    }
+
+    /** 样式改动：存偏好 + 重转换轨 */
+    fun updateStyle(fontSize: Int = prefs.fontSize,
+                    opacity: Float = prefs.opacity,
+                    area: Float = prefs.areaRatio,
+                    density: Int = prefs.density,
+                    top: Boolean = prefs.topEnabled,
+                    bottom: Boolean = prefs.bottomEnabled) {
+        prefs = prefs.copy(
+            fontSize = fontSize,
+            opacity = opacity,
+            areaRatio = area,
+            density = density,
+            topEnabled = top,
+            bottomEnabled = bottom,
+        )
+        _state.update {
+            it.copy(
+                danmuFontSize = prefs.fontSize,
+                danmuOpacity = prefs.opacity,
+                danmuArea = prefs.areaRatio,
+                danmuDensity = prefs.density,
+                danmuTop = prefs.topEnabled,
+                danmuBottom = prefs.bottomEnabled,
+            )
+        }
+        viewModelScope.launch {
+            danmuRepo.setPrefs(prefs)
+            val guid = itemGuid
+            val mapping = withContext(Dispatchers.IO) { danmuRepo.mapping(guid) }
+            if (mapping != null) replan(mapping, forGuid = guid)
+        }
+    }
+
+    // ---------- 手动匹配（D3） ----------
+
+    fun openManual() {
+        _state.update {
+            it.copy(manual = DanmuManualState(keyword = it.seriesTitle.ifBlank { it.title }))
+        }
+    }
+
+    fun closeManual() = _state.update { it.copy(manual = null) }
+
+    /** 从剧集列表退回搜索结果 */
+    fun selectManualAnimeBack() = _state.update {
+        it.copy(manual = it.manual?.copy(selected = null, episodes = emptyList()))
+    }
+
+    fun onManualKeyword(v: String) {
+        _state.update { it.copy(manual = it.manual?.copy(keyword = v)) }
+    }
+
+    fun searchManual() {
+        val m = _state.value.manual ?: return
+        val kw = m.keyword.trim()
+        if (kw.isEmpty()) {
+            _state.update { it.copy(manual = m.copy(error = "请输入关键词")) }
+            return
+        }
+        _state.update { it.copy(manual = m.copy(searching = true, error = null, selected = null, episodes = emptyList())) }
+        viewModelScope.launch {
+            runCatching { danmuRepo.searchAnime(kw) }
+                .onSuccess { list ->
+                    _state.update {
+                        it.copy(manual = it.manual?.copy(searching = false, animes = list, error = if (list.isEmpty()) "没有搜到" else null))
+                    }
+                }
+                .onFailure { e ->
+                    _state.update { it.copy(manual = it.manual?.copy(searching = false, error = e.message ?: "搜索失败")) }
+                }
+        }
+    }
+
+    fun selectManualAnime(anime: AnimeItem) {
+        _state.update { it.copy(manual = it.manual?.copy(selected = anime, loadingEpisodes = true, error = null)) }
+        viewModelScope.launch {
+            runCatching { danmuRepo.bangumi(anime.animeId) }
+                .onSuccess { info ->
+                    _state.update {
+                        it.copy(manual = it.manual?.copy(loadingEpisodes = false, episodes = info.episodes))
+                    }
+                }
+                .onFailure { e ->
+                    _state.update { it.copy(manual = it.manual?.copy(loadingEpisodes = false, error = e.message ?: "拉剧集失败")) }
+                }
+        }
+    }
+
+    fun applyManualEpisode(episode: BangumiEpisode) {
+        val manual = _state.value.manual ?: return
+        val anime = manual.selected ?: return
+        viewModelScope.launch {
+            val info = playInfo
+            val season = info?.parent_guid.orEmpty().ifBlank { itemGuid }
+            // 连带把整季的剧集表存下来：同季其他集切过去时会按集号自动换 episodeId
+            danmuRepo.saveManual(
+                fnosKey = itemGuid,
+                seasonKey = season,
+                animeId = anime.animeId,
+                animeTitle = anime.animeTitle,
+                localEpisodeNumber = info?.item?.episode_number ?: 0,
+                selected = episode,
+                allEpisodes = manual.episodes,
+            )
+            _state.update { it.copy(manual = null) }
+            val cur = info ?: return@launch
+            loadDanmu(itemGuid, cur)
+        }
+    }
+
+    suspend fun reportNow() {
+        val info = playInfo ?: return
+        val pos = controller.position.value
+        if (pos <= 0f) return
+        val dur = controller.duration.value.takeIf { it > 0f } ?: info.duration.toFloat()
+        runCatching {
+            repo.record(
+                itemGuid = itemGuid,
+                mediaGuid = info.media_guid,
+                videoGuid = info.video_guid,
+                audioGuid = info.audio_guid,
+                subtitleGuid = info.subtitle_guid,
+                ts = pos.toDouble(),
+                duration = dur.toDouble(),
+            )
+        }
+    }
+
+    /** 退出时补一次上报：ViewModel 已经在销毁，用不随它死的 scope */
+    fun reportOnExit() {
+        reportJob?.cancel()
+        val info = playInfo ?: return
+        val pos = controller.position.value
+        if (pos <= 0f) return
+        val dur = controller.duration.value.takeIf { it > 0f } ?: info.duration.toFloat()
+        exitScope.launch {
+            runCatching {
+                repo.record(
+                    itemGuid = itemGuid,
+                    mediaGuid = info.media_guid,
+                    videoGuid = info.video_guid,
+                    audioGuid = info.audio_guid,
+                    subtitleGuid = info.subtitle_guid,
+                    ts = pos.toDouble(),
+                    duration = dur.toDouble(),
+                )
+            }
+        }
+    }
+
+    companion object {
+        private val exitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
+
+        /** C6 自动连播倒计时秒数（原 5s，2026-11-02 用户觉得太久改成 3s） */
+        private const val AUTO_NEXT_SECONDS = 3
+
+        /**
+         * 断点续播的门槛（秒）：与 `MpvController.play()` 里 `pendingSeek = startSec.takeIf { it > 1.0 }`
+         * 保持一致——不到 1s 等于从头播，没必要弹「继续播放」。
+         */
+        private const val RESUME_MIN_SEC = 1.0
+
+        /** 外挂字幕缓存目录（cacheDir 下），按单集 guid 分子目录 */
+        private const val EXT_SUB_DIR = "ext_subs"
+
+        /** 等 mpv 完成 loadfile 的上限；超时也继续挂，最坏是这条字幕不生效 */
+        private const val SUBTITLE_LOAD_TIMEOUT_MS = 15_000L
+
+        /**
+         * 自动择轨前的缓冲（ms）：mpv 的 track-list 是懒注册的，`sub-add` 之后要一拍才出现新轨；
+         * 起播后也要等 duration 有值再读。300ms 足够，纯本地操作（2026-11-11）。
+         */
+        private const val AUTO_SUB_GRACE_MS = 300L
+
+        /** 字幕字号倍率范围（1.0 = 原样） */
+        private const val SUB_SCALE_MIN = 0.5f
+        private const val SUB_SCALE_MAX = 2f
+
+        /** 字幕纵向位置范围（100 = 原位置；>100 往下，文档提示过高会被裁切） */
+        private const val SUB_POS_MIN = 80f
+        private const val SUB_POS_MAX = 120f
+
+        /** 字幕时间偏移范围（秒） */
+        private const val SUB_DELAY_MIN = -30f
+        private const val SUB_DELAY_MAX = 30f
+
+        /**
+         * 判定"真播完"的位置容差（秒）。`eof-reached` 是解码器排空就成立，与 position 无关；
+         * 断流假 EOF 时位置还差得远。5 秒足够覆盖最后一帧/duration 取整误差。
+         */
+        private const val EOF_TOLERANCE_SEC = 5f
+
+        /** 断流恢复最多试几次，之后停在原地不再弹下一集 */
+        private const val MAX_STALL_RECOVERIES = 2
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "_说明": "复制本文件为 tools/danmu.local.json 再填。ddp 账号只在本机用，已 gitignore，不会提交。",
+
+  "url": "192.168.1.173:9321",
+  "token": "87654321",
+  "fileName": "[LoliHouse] Saijo no Osewa - 01 [WebRip 1080p HEVC-10bit AAC SRTx2].mkv",
+
+  "title": "无职转生",
+  "season": 1,
+  "episode": 1,
+  "episodeCount": 0,
+
+  "proxy": "",
+
+  "ddp": {
+    "gateway": "",
+    "username": "",
+    "password": ""
+  }
+}

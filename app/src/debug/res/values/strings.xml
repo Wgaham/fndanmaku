@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- debug 专属：资源覆盖（app/src/debug 的同名资源会盖掉 main 里的），
+         桌面图标下面显示「肥牛Player Debug」，和 release 一眼能分开 -->
+    <string name="app_name">肥牛Player Debug</string>
+</resources>
