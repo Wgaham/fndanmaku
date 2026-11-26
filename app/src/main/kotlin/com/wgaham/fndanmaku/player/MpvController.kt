@@ -141,7 +141,7 @@ class MpvController(private val context: Context) {
         // 播完停在最后一帧、不卸载文件。eof-reached 只在 keep-open 下才是稳定的 true
         // （默认会卸文件，属性随之退回 false），自动连播（C6）靠它触发
         MPVLib.setOptionString("keep-open", "yes")
-        // 前向缓冲：上限 2 分钟，掉到 1 分钟才补（2026-11-19 定稿，历史见下）。
+        // 前向缓冲：上限 2 分钟，掉到 1.5 分钟就补（2026-11-26 定稿，历史见下）。
         //
         // 历史：mpv 默认 `cache-secs=3600000`（等于不限），实际只被 `demuxer-max-bytes=150MiB` 卡住，
         // 局域网两秒读满 150MiB 后停止读取，低码率（3~4 Mbps）算下来两次读盘间隔 5~7 分钟，
@@ -151,13 +151,22 @@ class MpvController(private val context: Context) {
         // 没有低水位（`demuxer-hysteresis-*` 默认 0），结果变成**每几秒补几十 KB 的零碎读取**——
         // 硬盘虽然不休眠了，但磁头一直在做小 I/O，达不到"大块读"的意图。
         //
-        // 现在用"高水位 2 分钟 + 低水位 1 分钟"：补到 120s 停手，一直不读，等播放消耗到 60s
-        // 才一次性读回 1 分钟的量（3~4 Mbps 约 27~30 MB，局域网一两秒读完）。读盘周期 60s < 5 分钟，
-        // 既保证休眠窗口内一定有 I/O，又把读取从"零碎"变成"大块顺序"。
-        // 3 分钟 → 2 分钟（2026-11-19 用户要求）：包队列峰值降到原来的 2/3，周期缩到 60s。
-        // 浮窗验收：「缓存时长」应呈 2:00 ⇄ 1:00 的锯齿，「网络缓存速度」周期性出现几十 Mbps 尖峰。
+        // 现在用"高水位 2 分钟 + 低水位 1.5 分钟"：补到 120s 停手，一直不读，等播放消耗到 90s
+        // 才一次性读回 30 秒的量（3~4 Mbps 约 13 MB，局域网一两秒读完）。
+        // 停读时长 = cache-secs - hysteresis = **30 秒**，比 11-19 那版的 60 秒短一半。
+        //
+        // 为什么把低水位从 60s 抬到 90s（2026-11-26 用户实测 + 自己做的 TCP 实测）：
+        // 停读那段时间连接上没有任何数据流动，nginx `send_timeout` / 中间设备的会话超时会把连接关掉；
+        // 连接一断，ffmpeg 读到 EOF，demux 认为文件结束 → 假片尾 / 卡在暂停（见 PlayerViewModel.onEnded）。
+        // 实测（原始 socket 读 1MB 后完全停止 recv，模拟 mpv 停手）：
+        //   停读 10/20/45/**60** 秒 → 续读正常；停读 **70/80/90/120** 秒 → 续读几 MB 后 EOF，连接已被关。
+        // 也就是说 60 秒正好踩在断开线上，余量只有 5~10 秒，抖一下就断（用户 19 分钟那次的来源）。
+        // 抬到 90s 后停读 30 秒，离断点还有 40 秒余量。
+        // 代价：块从 ~30 MB 降到 ~13 MB，补读从每 60 秒一次变成每 30 秒一次——仍是顺序大块读，
+        // 周期 30s 远小于 NAS 5 分钟休眠阈值，"大块"的意图保住了，只是频率翻倍。
+        // 浮窗验收：「缓存时长」应呈 2:00 ⇄ 1:30 的锯齿，「网络缓存速度」周期性出现几十 Mbps 尖峰。
         MPVLib.setOptionString("cache-secs", "120")
-        MPVLib.setOptionString("demuxer-hysteresis-secs", "60")
+        MPVLib.setOptionString("demuxer-hysteresis-secs", "90")
         // 字节上限回到 libmpv 默认 150MiB（2026-11-19 用户要求，原显式抬到 256MiB）。
         // 显式写死而不是删掉这行，是为了不随 libmpv 版本默认值漂移。
         // 2 分钟窗口在 150MiB 下能撑到约 10.5 Mbps：低于这个码率时间先到、窗口完整 2:00；
@@ -259,6 +268,26 @@ class MpvController(private val context: Context) {
     fun seekTo(sec: Double) {
         pendingSeek = null
         MPVLib.command("seek", sec.toString(), "absolute")
+    }
+
+    /**
+     * 断流恢复（2026-11-26）：重新 loadfile 同一个直链。
+     *
+     * 为什么不能用 [seekTo] 代替：目标落在 demux 缓存里时 mpv 走 `execute_cache_seek()`，
+     * 只挪 reader 指针、**不重开 HTTP 连接**；而断流死掉的正是那条连接，结果就是
+     * "seek 回去 → 播完缓存剩的几秒 → 又 EOF"。`loadfile` 会重建 demuxer 和 stream，
+     * 是唯一能重新发 Range 请求的入口。
+     *
+     * 与 [play] 的区别：不清 `_position`/`_duration`（否则进度条会瞬间归零再跳回）。
+     */
+    fun reload(url: String, headers: String, startSec: Double) {
+        if (!initialized) return
+        if (headers.isNotEmpty()) MPVLib.setPropertyString("http-header-fields", headers)
+        _ended.value = false
+        pendingSeek = startSec.takeIf { it > 1.0 }
+        tracksPollTick = 0
+        MPVLib.command("loadfile", url, "replace")
+        setPaused(false)
     }
 
     fun setPaused(paused: Boolean) {
@@ -523,8 +552,9 @@ class MpvController(private val context: Context) {
         MPVLib.getPropertyDouble("cache-speed")?.let {
             miscRows += StatRow("网络缓存速度", formatBitrate(it * 8))
         }
-        // 前向缓存时长（`queue->last_ts - base_ts`）。正常播放应走 2:00 ⇄ 1:00 锯齿：
-        // 2:00 停读 → 掉到 1:00 补回 2:00。一直贴着 2:00 说明预读判据没吃上 hysteresis，
+        // 前向缓存时长（`queue->last_ts - base_ts`）。正常播放应走 2:00 ⇄ 1:30 锯齿：
+        // 2:00 停读 → 掉到 1:30 补回 2:00（停读 30 秒，见 ensureInit 里为什么不是 1:00）。
+        // 一直贴着 2:00 说明预读判据没吃上 hysteresis，
         // 一直往下掉说明没在读盘（这时该看上一行的速度）。
         // 进度条**向左**拖后会短暂大于 2:00：mpv 会复用后向缓存，此时前向数据 = 旧缓存末端 - 新位置。
         // 后向上限已收紧到 16MiB（见 ensureInit 注释），所以这个"超限"最多是 2:00 + 约 37s，

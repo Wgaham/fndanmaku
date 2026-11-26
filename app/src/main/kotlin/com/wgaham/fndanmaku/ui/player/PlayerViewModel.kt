@@ -151,8 +151,21 @@ class PlayerViewModel(
     /** 起播时 stream 返回的文件字节数，播放信息浮窗兜底用（mpv 的 file-size 某些源拿不到） */
     private var lastFileSize = 0L
 
-    /** 假 EOF（断流）恢复次数，成功播放后清零，见 [recoverFromStall] */
+    /** 当前这集的直链与请求头（断流恢复要重发一次 loadfile，见 [recoverFromStall]） */
+    private var lastUrl: String? = null
+    private var lastHeaders = ""
+    private var lastSubs: List<SubtitleStream> = emptyList()
+
+    /**
+     * 断流恢复次数，[RECOVER_RESET_MS] 内再次断流才算"恢复失败"累加。
+     * 单集内正常播放（间隔以分钟计）每次都是第 1 次，不会被上限挡住。
+     */
     private var stallRecoveries = 0
+    private var lastRecoverAt = 0L
+    /** 已经被判为"网络中断"：此时 mpv 停在 EOF，普通 togglePause 不会有任何效果 */
+    private var stalled = false
+    /** 本次暂停的开始时刻（`elapsedRealtime`），未暂停时为 0 */
+    private var pauseStartedAt = 0L
 
     /**
      * 弹幕文字宽度测量（2026-11-17）。
@@ -195,7 +208,12 @@ class PlayerViewModel(
             controller.duration.collect { v -> _state.update { it.copy(duration = v) } }
         }
         viewModelScope.launch {
-            controller.paused.collect { v -> _state.update { it.copy(paused = v) } }
+            controller.paused.collect { v ->
+                _state.update { it.copy(paused = v) }
+                // 暂停期间缓存不消耗 → mpv 完全不读 → 连接空闲，超过服务端容忍时长必被关（实测 70s）。
+                // 记下起点，恢复播放时据此决定要不要直接重开连接（见 togglePlay）。
+                pauseStartedAt = if (v) android.os.SystemClock.elapsedRealtime() else 0L
+            }
         }
         viewModelScope.launch {
             controller.ended.collect { v ->
@@ -203,8 +221,6 @@ class PlayerViewModel(
                 if (v) {
                     onEnded()
                 } else {
-                    // 真正恢复播放（或换集）时把断流重试计数清零
-                    stallRecoveries = 0
                     cancelAutoNext()
                 }
             }
@@ -257,6 +273,8 @@ class PlayerViewModel(
         autoNextJob?.cancel()
         autoNextJob = null
         stallRecoveries = 0
+        lastRecoverAt = 0L
+        stalled = false
         _state.update {
             it.copy(
                 loading = true,
@@ -283,7 +301,11 @@ class PlayerViewModel(
                 val stream = streamResult.getOrNull()
                 val url = repo.mediaUrl(info.media_guid)
                     ?: throw IllegalStateException("没有可用的播放地址")
-                controller.play(url, repo.mediaHeaders(url), info.ts)
+                val headers = repo.mediaHeaders(url)
+                lastUrl = url
+                lastHeaders = headers
+                lastSubs = stream?.subtitle_streams.orEmpty()
+                controller.play(url, headers, info.ts)
                 controller.setSpeed(_state.value.speed)
                 applySubtitleStyle()
                 // 续播提示（2026-11-09）：每次起播都按**这一集自己**的断点判断，页内换集/下一集
@@ -335,11 +357,12 @@ class PlayerViewModel(
     /** 播完一集：停在最后一帧（mpv keep-open），并起倒计时 */
     private fun onEnded() {
         val s = _state.value
-        // 假 EOF（2026-11-24 用户实测）：暂停较久后继续播放，偶尔在视频没放完时弹「下一集」。
-        // 根因：mpv 的 `eof-reached` = video/audio 都 `STATUS_EOF`，跟 position/duration 无关；
-        // 暂停时缓存补满即停读，HTTP 长连接空闲，超过 nginx keepalive / NAT 会话时间后被对端回收，
-        // 恢复播放时 demux 读到断流，mpv 把"流读完"当文件结束。
-        // 判据：位置离片尾还远 → 不是真播完，低层 seek 一次（会关旧连接、重发 Range 请求）。
+        // 假 EOF（2026-11-24 用户实测）：视频没放完就 EOF。
+        // 根因：mpv 的 `eof-reached` = video/audio 都 `STATUS_EOF`，跟 position/duration 无关。
+        // 我们的缓存策略是"补满 2 分钟就停读 60 秒"（`demuxer-hysteresis-secs=60`），
+        // 这 60 秒里 HTTP 连接上没有任何数据流动，超过 nginx `send_timeout`（默认 60s）
+        // 或中间的 NAT 会话时间就被对端回收；再次读时 ffmpeg 拿到断流，demux 认为文件结束。
+        // 判据：位置离片尾还远 → 不是真播完，走 [recoverFromStall] 重开连接。
         if (s.duration > 0f && s.position < s.duration - EOF_TOLERANCE_SEC) {
             recoverFromStall(s.position)
             return
@@ -350,22 +373,47 @@ class PlayerViewModel(
     }
 
     /**
-     * 断流恢复：seek 到断流位置让 mpv 重新建连接。
+     * 断流恢复（2026-11-26 重写）。
      *
-     * 连续 [MAX_STALL_RECOVERIES] 次都救不回来就停在原地（保持暂停），不再弹下一集、也不提示——
-     * 用户拖一下进度条同样会触发新的 seek，等于手动重连。
-     * 成功（`eof-reached` 变回 false）时计数在 collect 的 else 分支清零。
+     * **为什么不能用 seek**：目标位置落在 demux 缓存内时，mpv 走 `execute_cache_seek()`，
+     * 只把 reader 指针挪回去、**不重开 HTTP 连接**——而死掉的正是那条连接。于是变成
+     * 「seek 回去 → 播完缓存里剩的几秒 → 又 EOF」，两次之后停在暂停，用户点播放也起不来
+     * （mpv 还在 EOF 状态，`pause=false` 不产生新数据）。19 分钟处正好撞上服务端回收连接，
+     * 就是用户 2026-11-26 报的"播放中自动暂停、点了还是暂停"。
+     *
+     * 现在改成重新 `loadfile` 同一个直链：只有它会让 mpv 重建 demuxer 与 stream，
+     * 重新发 Range 请求。代价是解码器重启、画面黑一下（几百毫秒），外挂字幕要重新挂。
      */
     private fun recoverFromStall(position: Float) {
-        if (stallRecoveries >= MAX_STALL_RECOVERIES) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        // 间隔够久 = 上一次恢复是真的救回来了；紧挨着再 EOF = 上次没生效，继续累加
+        stallRecoveries = if (now - lastRecoverAt < RECOVER_RESET_MS) stallRecoveries + 1 else 1
+        lastRecoverAt = now
+
+        val url = lastUrl
+        if (url == null || stallRecoveries > MAX_STALL_RECOVERIES) {
+            stalled = true
             controller.setPaused(true)
+            _state.update { it.copy(error = "网络中断，播放已停止。点画面或拖动进度条可再试，返回重进也可以") }
             return
         }
-        stallRecoveries++
-        // 顺手清掉 UI 的结束态，否则 [togglePlay] 会把「解除暂停」当成"重播"，seek 回 0
+        stalled = false
+        reopenAt(position)
+    }
+
+    /**
+     * 从 [position] 处重开一次连接（`loadfile` 同一 URL）。
+     *
+     * 两个调用点共用：断流后的恢复、以及暂停太久后主动重连（见 [togglePlay]）。
+     */
+    private fun reopenAt(position: Float) {
+        val url = lastUrl ?: return
         _state.update { it.copy(ended = false) }
-        controller.seekTo(position.toDouble())
-        controller.setPaused(false)
+        controller.reload(url, lastHeaders, position.toDouble())
+        controller.setSpeed(_state.value.speed)
+        // 字幕字号/位置/时间偏移都是 mpv 的全局属性，loadfile 不会重置，这里不用重新套
+        // loadfile replace 会清掉外挂字幕轨，重新挂一遍（内部会再按简体优先选一次轨）
+        if (lastSubs.isNotEmpty()) loadExternalSubtitles(itemGuid, lastSubs)
     }
 
     /** 有下一集才倒计时；电影 / 最后一集 / 关掉自动连播时什么都不做 */
@@ -511,14 +559,37 @@ class PlayerViewModel(
     }
 
     fun togglePlay() {
+        // 网络中断停住后，点画面等于「再试一次」：普通 togglePause 在 EOF 态下毫无作用，
+        // 用户看到的就是"点了播放又变回暂停"（2026-11-26 用户报）。
+        if (stalled) {
+            stallRecoveries = 0
+            recoverFromStall(_state.value.position)
+            return
+        }
+        val s = _state.value
+        // 暂停太久后恢复：那条连接早就被服务端关掉了（实测停读 70s 就 EOF），
+        // 直接播只会先放完缓存里的几分钟、到断点再黑一次。这里干脆先重开连接再播，
+        // 用户只黑一次，之后是连续的。
+        // 注意排除 ended：片尾停在最后一帧时 pause 也是 true，那时点播放是要"从头重播"，
+        // 走下面的 ended 分支，不能被这里改成 reload 到片尾。
+        val pausedLong = !s.ended && s.paused && pauseStartedAt > 0 &&
+            android.os.SystemClock.elapsedRealtime() - pauseStartedAt > PAUSE_RELOAD_MS
+        if (pausedLong && lastUrl != null) {
+            pauseStartedAt = 0L
+            reopenAt(s.position)
+            return
+        }
         controller.togglePause()
-        if (_state.value.ended) {
+        if (s.ended) {
             controller.seekTo(0.0)
             controller.setPaused(false)
         }
     }
 
     fun seekTo(sec: Float) {
+        // 手动拖进度条 = 用户自己重开连接（seek 走 demuxer 层），顺手清掉"网络中断"提示与停住标记
+        if (_state.value.error != null) _state.update { it.copy(error = null) }
+        stalled = false
         controller.seekTo(sec.toDouble())
     }
 
@@ -997,7 +1068,20 @@ class PlayerViewModel(
          */
         private const val EOF_TOLERANCE_SEC = 5f
 
-        /** 断流恢复最多试几次，之后停在原地不再弹下一集 */
+        /** 断流恢复的重新 loadfile 上限：间隔 [RECOVER_RESET_MS] 内连续撞到才算数 */
         private const val MAX_STALL_RECOVERIES = 2
+
+        /**
+         * 两次断流间隔超过这个值，就认为上次恢复生效了（正常播放的断流间隔以分钟计）。
+         * 反过来，紧挨着再 EOF 说明恢复没救回来，继续累加、够次数就停手。
+         */
+        private const val RECOVER_RESET_MS = 10_000L
+
+        /**
+         * 暂停超过这个时长，恢复播放时直接重开连接。
+         * 依据是 2026-11-26 的 TCP 实测：停读 60 秒还活着、70 秒就被 nginx 关掉。
+         * 取 60 秒是因为暂停那一刻起就不再补读，到第 60 秒已经在断开边缘了。
+         */
+        private const val PAUSE_RELOAD_MS = 60_000L
     }
 }
