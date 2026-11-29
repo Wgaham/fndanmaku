@@ -3,6 +3,7 @@ package com.wgaham.fndanmaku.data.fnos
 import okhttp3.ResponseBody
 import retrofit2.http.Body
 import retrofit2.http.GET
+import retrofit2.http.HTTP
 import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -36,6 +37,21 @@ interface FnosApi {
     /** 全局搜索：`q` 是唯一参数（2026-11-05 实测；再加 page_size 会 invalid sign） */
     @GET("api/v1/search/list")
     suspend fun search(@Query("q") keyword: String): Envelope<List<PlayListItem>>
+
+    /**
+     * 标记已看 / 取消已看（2026-11-29 实证）。
+     * 传季 guid 会级联到整季全部集，并清空它们的 `ts` —— 见 [WatchedReq] 注释。
+     * `DELETE` 同样要带 body（签名按 body 的 md5 算）。
+     */
+    @POST("api/v1/item/watched")
+    suspend fun markWatched(@Body body: WatchedReq): Envelope<Boolean>
+
+    // ⚠️ Retrofit 的 `@DELETE` 声明为"无 body"，带 `@Body` 会在运行期抛
+    // "Non-body HTTP method cannot contain @Body or @TypedOutput."，
+    // 而飞牛这个接口**取消已看也必须带 body**（签名按 body 的 md5 算），
+    // 所以只能用 `@HTTP(hasBody = true)` 显式声明（2026-11-29 用户实测踩到）。
+    @HTTP(method = "DELETE", path = "api/v1/item/watched", hasBody = true)
+    suspend fun unmarkWatched(@Body body: WatchedReq): Envelope<Boolean>
 
     @GET("api/v1/play/list")
     suspend fun playList(): Envelope<List<PlayListItem>>

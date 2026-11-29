@@ -15,6 +15,7 @@ import com.wgaham.fndanmaku.data.danmu.DanmuRepo
 import com.wgaham.fndanmaku.data.danmu.DanmakuItem
 import com.wgaham.fndanmaku.data.store.DanmuPrefs
 import com.wgaham.fndanmaku.data.store.PlayPrefs
+import com.wgaham.fndanmaku.di.AppContainer
 import com.wgaham.fndanmaku.data.store.Settings
 import com.wgaham.fndanmaku.data.store.SubPrefs
 import com.wgaham.fndanmaku.data.store.SubtitleStore
@@ -340,6 +341,9 @@ class PlayerViewModel(
         viewModelScope.launch {
             // 换集前先把上一集的进度补报掉，否则服务端停在 15s 前的位置
             reportNow()
+            // 再判断要不要把上一集标成已看（2026-11-29，对齐官方客户端）：
+            // 必须在 itemGuid 换掉之前调，否则标的是新那一集
+            markWatchedIfNearlyDone(itemGuid)
             itemGuid = guid
             prepare()
         }
@@ -369,6 +373,11 @@ class PlayerViewModel(
         }
         // eof 时 mpv 的 pause 仍是 false，界面会显示成"暂停"图标；这里统一置成暂停态
         controller.setPaused(true)
+        // 播完了：把这一集标成已看（2026-11-29 对齐官方客户端）。
+        // 先停掉 15s 一次的上报循环——标记会把 ts 清零，循环再上报一次又写回接近片尾的进度，
+        // 服务端就会出现"已看但还有进度"这种官方客户端从不产生的组合。
+        reportJob?.cancel()
+        markWatchedIfNearlyDone(itemGuid)
         startAutoNext()
     }
 
@@ -1003,17 +1012,28 @@ class PlayerViewModel(
         }
     }
 
-    /** 退出时补一次上报：ViewModel 已经在销毁，用不随它死的 scope */
-    fun reportOnExit() {
+    /**
+     * 离开播放页（`PlayerActivity.onStop`）：补一次进度上报；**真的退出**（不是切后台）且
+     * 已播到 [WATCHED_THRESHOLD] 以上时，再把这一集标成已看（2026-11-29 对齐官方客户端）。
+     *
+     * 为什么用 `exitScope`：ViewModel 随后就销毁，`viewModelScope` 会被取消，这条写入必须活着。
+     * 为什么 record 和标记要放在**同一个协程里顺序执行**：标记会把 `ts` 清零，
+     * 两者并发的话可能先清后写，服务端留下"已看但还有 95% 进度"的组合。
+     *
+     * @param finishing true = 正在退出播放页（返回/左箭头）；false = 只是切到后台
+     */
+    fun reportOnExit(finishing: Boolean = false) {
         reportJob?.cancel()
         val info = playInfo ?: return
         val pos = controller.position.value
         if (pos <= 0f) return
         val dur = controller.duration.value.takeIf { it > 0f } ?: info.duration.toFloat()
+        val guid = itemGuid
+        val markWatched = finishing && dur > 0f && pos >= dur * WATCHED_THRESHOLD
         exitScope.launch {
             runCatching {
                 repo.record(
-                    itemGuid = itemGuid,
+                    itemGuid = guid,
                     mediaGuid = info.media_guid,
                     videoGuid = info.video_guid,
                     audioGuid = info.audio_guid,
@@ -1022,7 +1042,28 @@ class PlayerViewModel(
                     duration = dur.toDouble(),
                 )
             }
+            if (markWatched) runCatching { repo.setWatched(guid, true) }
+            // 两笔都写完了才通知详情页重拉集列表（2026-11-29）。
+            // 详情页的 ON_RESUME 比这两笔请求先到，只按生命周期刷新会拿到退出前的旧数据。
+            AppContainer.playbackWrites.value += 1
         }
+    }
+
+    /**
+     * 进度过 [WATCHED_THRESHOLD] 就把这一集标成已看（2026-11-29）。
+     *
+     * 服务端副作用：标记会把该集 `ts` 清零（`docs/fnos-protocol.md` §4 结论 2），
+     * 所以只在高进度时做；取消已看不会恢复进度，这是官方客户端的既有行为。
+     * 用 `exitScope` 发请求：换集/退出时 `viewModelScope` 可能已经被取消，这条写入得活着。
+     *
+     * @param guid 要标记的**集** guid，调用方必须在切换 `itemGuid` 之前把旧值传进来
+     */
+    private fun markWatchedIfNearlyDone(guid: String) {
+        val info = playInfo ?: return
+        val pos = controller.position.value
+        val dur = controller.duration.value.takeIf { it > 0f } ?: info.duration.toFloat()
+        if (dur <= 0f || pos < dur * WATCHED_THRESHOLD) return
+        exitScope.launch { runCatching { repo.setWatched(guid, true) } }
     }
 
     companion object {
@@ -1067,6 +1108,13 @@ class PlayerViewModel(
          * 断流假 EOF 时位置还差得远。5 秒足够覆盖最后一帧/duration 取整误差。
          */
         private const val EOF_TOLERANCE_SEC = 5f
+
+        /**
+         * 判定"播到 95% 以上"就自动标记已看（2026-11-29，对齐官方客户端）。
+         * 只在三个时机判断：退出播放页 / 换集（下一集按钮、选集浮窗）/ 播完。
+         * 取 95% 是照官方客户端的行为，留 5% 给片尾字幕，避免差几秒没看完就被标已看。
+         */
+        private const val WATCHED_THRESHOLD = 0.95f
 
         /** 断流恢复的重新 loadfile 上限：间隔 [RECOVER_RESET_MS] 内连续撞到才算数 */
         private const val MAX_STALL_RECOVERIES = 2

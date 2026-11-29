@@ -269,6 +269,17 @@ data class StreamInfo(
     val file_stream: FileStream = FileStream(),
 )
 
+/**
+ * 「标记已看 / 取消已看」请求体（2026-11-29 实测）。
+ *
+ * ⚠️ `item_guid` 传**集** guid 只改该集；传**季 / 剧** guid 服务端会**级联**到其下全部集，
+ * 且每集的 `ts`（播放进度）一并清零、取消也不恢复。详见 docs/fnos-protocol.md §4 结论 2。
+ */
+@Serializable
+data class WatchedReq(
+    val item_guid: String = "",
+)
+
 @Serializable
 data class RecordReq(
     val item_guid: String = "",

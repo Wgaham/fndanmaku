@@ -8,6 +8,7 @@ import com.wgaham.fndanmaku.data.store.CacheCleaner
 import com.wgaham.fndanmaku.data.store.DanmuStore
 import com.wgaham.fndanmaku.data.store.Settings
 import com.wgaham.fndanmaku.data.store.SubtitleStore
+import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.OkHttpClient
 
 /**
@@ -48,6 +49,15 @@ object AppContainer {
 
     @Volatile
     var lastPlayedTs: Double = 0.0
+
+    /**
+     * 播放页把「进度 + 95% 自动标记已看」**都写完**之后自增（2026-11-29）。
+     *
+     * 为什么需要它：退出播放页时那两笔写入都在 `PlayerActivity.onStop` 的 IO 协程里异步发出，
+     * 详情页的 `ON_RESUME` 常常比它们先到 → 只按生命周期刷新会拿到**退出前**的数据，
+     * 表现为"返回后进度/已看状态不动"。订阅这个计数器就是"服务端确实写完了"的信号。
+     */
+    val playbackWrites = MutableStateFlow(0)
 
     /** 弹幕服务：独立 OkHttp（不走 Authx），鉴权只在路径 TOKEN */
     val danmuRepo: DanmuRepo by lazy { DanmuRepo(settings, danmuStore) }

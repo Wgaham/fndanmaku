@@ -1,0 +1,121 @@
+# 变更说明 · 1.8.0
+
+> 基线提交：`26796f3`（1.7.9）。本文覆盖该提交之后的**全部改动**。
+> 版本已递增：`versionCode 22` / `versionName 1.8.0`（`python tools/bump_version.py minor`，2026-11-29）。
+> release 产物：`app/build/outputs/apk/release/app-release.apk`，**45.7 MB**，已签名并装机冒烟通过。
+
+---
+
+## 一、新增功能
+
+### 1. 详情页「整季已看」开关
+- 播放按钮右侧新增 46dp 圆钮：未看是空心圆 + 灰勾，已看是主色实心圆 + 白勾。
+- 点未看 → 弹确认框（该操作会**清空本季每集的播放进度且不可恢复**）→ `POST api/v1/item/watched` 传**季 guid**，服务端一次性级联到全部集，不是客户端逐集循环。
+- 点已看 → 直接 `DELETE` 同接口取消（不弹框，只是把 `watched` 置 0）。
+- 「已看」判定 = 当前季**全部集** `watched == 1`。服务端不聚合季级状态（`season/list` 的 `watched` 恒 0），只能按集列表自己算，所以切季、刷新集列表后这个状态会自动跟着变。
+- 电影/单集没有「季」这一层，不显示该按钮。
+
+### 2. 选集卡片「单集已看」角标
+- 位置：封面**左上角**（右下是清晰度角标、底边是进度条，左上唯一空位）。不动行高，也不动「只有封面能起播」的既有交互。
+- 两态：未看 = 半透明黑底 + 白色细圆环（22dp，常驻显示，保证可发现）；已看 = 主色实心圆 + 白勾。
+- 已看的整体识别：封面压 45% 黑罩 + 集名转灰 + 不画进度条（标记会清空 `ts`，本来就没有进度）。
+- 触控热区 36dp，压在封面上层且自己消费点击，不会连带起播。
+- 点击直接切换，**不弹确认框**（只清这一集；整季才弹）。请求中只禁用被点的那一张卡，`Set<String>` 记 per-guid 状态。
+- 标记成功后做**局部更新**（`watched` / `ts`），不重拉整季列表，避免整行重组闪烁。
+
+### 3. 播到 95% 自动标记已看（对齐官方客户端）
+三个触发点，判据 `position ≥ duration × 0.95`：
+- **播放结束**：先停上报循环再标记，避免 15s 上报循环把 `ts` 写回去，产生「已看但有进度」的组合（官方从不产生）。
+- **切换下一集 / 选集浮窗换集**：先补报进度，再按旧 guid 判断是否标记。
+- **退出播放页**（`isFinishing`）：进度上报与标记在同一个协程里顺序执行，防并发「先清后写」。
+
+切到后台（按 Home / 锁屏）不算退出，不标记。只对**集** guid 调，绝不对季/剧 guid 调。
+
+### 4. 播放退出后自动刷新
+- 详情页：返回后对应集的进度条与已看状态立即更新。
+- 首页「继续观看」：返回后第一张卡换成刚看的剧、进度位置正确。
+- 根因是退出时的两笔写入（`play/record` + 95% 标记）在 `onStop` 的 IO 协程里异步发出，而 `ON_RESUME` 几乎总是先到，拿到的是退出前的数据。新增 `AppContainer.playbackWrites` 作为「两笔都写完」的信号，两个页面都订阅它；`ON_RESUME` 保留作兜底。
+- 首页仍保留 `promoteLastPlayed()` 本地兜底（服务端 `play/list` 排序有延迟，用刚播的那集顶到第一位）。
+
+---
+
+## 二、界面调整
+
+| 调整 | 说明 |
+|---|---|
+| 底部标签「首页」→「影视」 | 只改文案，页面与路由仍是 `HomeScreen` / `HomeKey` |
+| 已看图标统一为对勾 | 整季按钮由 `Visibility` 眼睛改为 `Icons.Filled.Check`，与单集角标同一套语汇 |
+
+---
+
+## 三、问题修复
+
+1. **点「取消已看」必崩**：`@DELETE` 声明为无 body，带 `@Body` 时 Retrofit 运行期抛 `Non-body HTTP method cannot contain @Body`。而飞牛这个接口取消已看也必须带 body（签名按 body 的 md5 算），改用 `@HTTP(method = "DELETE", hasBody = true)`。
+2. **从播放页返回不刷新**：见上文「播放退出后自动刷新」。
+
+---
+
+## 四、构建与工程
+
+| 项 | 变化 |
+|---|---|
+| R8 | release `isMinifyEnabled = true` + `isShrinkResources = true`，新建 `app/proguard-rules.pro`（`is.xyz.mpv.**` 整包 keep + native 方法名 keep） |
+| release 体积 | 53.8 MB → 47.9 MB（开 R8）→ **45.7 MB**（升 AGP 后新版 R8 裁得更狠） |
+| 新依赖 | `androidx.compose.material:material-icons-extended`（BOM 管理）。debug 全量进包 58.4 → 65.0 MB，release 靠 R8 裁净 |
+| AGP | 9.0.1 → **9.5.3** |
+| Gradle | 9.1.0 → **9.8.2**（wrapper 已固定 `distributionSha256Sum`，与官方校验和一致） |
+| 新增脚本 | `tools/fix_sdk_xml_version.py`（AGP < 9.2 时期的临时修法，现已退休，保留备用） |
+
+**为什么升工具链**：构建时那条 `SDK XML versions up to 3 but ... version 4` 警告来自 AGP 内嵌的 `sdklib`——9.0.1 带 32.0.1，只认 schema v3；**sdklib 32.2.0（AGP 9.2.0）起**才支持 v4/v5。升到 9.5.3 后警告消失，SDK 的 `package.xml` 保持 cmdline-tools 写出的原样不动。
+（AGP 9.6.0 在 2026-11 只有 alpha，未采用。）
+
+**验证**：debug / release 均构建通过；release 签名证书不变；release 装机启动无 crash；dex 里 `is/xyz/mpv/MPVLib` 仍保留 36 处（R8 keep 生效）。
+
+---
+
+## 五、行为说明（不是 bug）
+
+- **标记已看会清空播放进度**，取消标记**不恢复**。这是服务端语义：`watched` 与 `ts` 完全独立，`ts` 只能由 `play/record` 重新写入。整季标记会一次清空整季所有集的进度。
+- 因此单集「取消已看」后，进度条不会回来，卡片显示为「未看且无进度」。
+- 整季标记有二次确认框；单集标记没有（影响面只有一集）。
+
+---
+
+## 六、文件清单
+
+| 文件 | 改动 |
+|---|---|
+| `data/fnos/Dto.kt` | 新增 `WatchedReq` |
+| `data/fnos/FnosApi.kt` | 新增 `item/watched` 的 POST / DELETE（DELETE 带 body） |
+| `data/fnos/FnosRepo.kt` | 新增 `setWatched(guid, watched)` |
+| `di/AppContainer.kt` | 新增 `playbackWrites: MutableStateFlow<Int>` 写入完成信号 |
+| `ui/player/PlayerViewModel.kt` | 95% 自动标记、`reportOnExit(finishing)`、写完自增信号 |
+| `ui/player/PlayerActivity.kt` | `onStop` 传 `isFinishing` |
+| `ui/detail/DetailViewModel.kt` | `seasonWatched` 派生、`setSeasonWatched`、`setEpisodeWatched`、`refreshEpisodes` 切季守卫 |
+| `ui/detail/DetailScreen.kt` | 整季按钮、单集角标、订阅刷新信号 |
+| `ui/home/HomeScreen.kt` | 订阅刷新信号，刷新「继续观看」 |
+| `Navigation.kt` | 底部标签「首页」→「影视」 |
+| `app/build.gradle.kts` | 开 R8、加图标库依赖 |
+| `app/proguard-rules.pro` | 新建 |
+| `gradle/libs.versions.toml` | AGP 9.5.3 |
+| `gradle/wrapper/gradle-wrapper.properties` | Gradle 9.8.2 + 校验和 |
+| `tools/fix_sdk_xml_version.py` | 新建（已退休） |
+| `README.md` / `DEVELOPMENT.md` / `TASKS.md` | 环境要求、工具链表、任务与手测清单 |
+
+> `docs/fnos-protocol.md` §4 补充了 `watched` / `ts` 的实证语义（该目录不进仓库）。
+
+---
+
+## 七、待手测（9 条）
+
+| 编号 | 一句话 |
+|---|---|
+| `HDD-SLEEP-2MIN` | 缓存「2:00 ⇄ 1:30」锯齿、约 30 秒一次读盘尖峰 |
+| `MOVIE-DANMU` | 电影标题不再「A · A」、电影能匹配到弹幕 |
+| `FAKE-EOF` / `STALL-RECOVER` | 长暂停后不误弹下一集、断流能自愈 |
+| `DETAIL-WATCHED` | 整季勾选 → 全季变已看、进度清零；再点取消 |
+| `R8-ENABLE` | release 包全链路回归（登录/浏览/详情/播放/弹幕/设置） |
+| `AUTO-WATCHED` | 95% 以上退出 / 播完 / 换集三个触发点 |
+| `DETAIL-REFRESH` | 播放退出 → 详情页进度与已看立即更新 |
+| `HOME-REFRESH` | 播放退出 → 首页「继续观看」第一张与进度正确 |
+| `EPISODE-WATCHED` | 单集角标两态切换、整季按钮联动、电影页也可点 |

@@ -94,6 +94,15 @@ fun HomeScreen(
         if (firstResume) firstResume = false else vm.refreshContinueWatching()
     }
 
+    // 播放页把进度写完后的信号（2026-11-29，与详情页同一套）。
+    // 上面的 ON_RESUME 往往早于退出补报落库（那几笔写入是异步发出的），等它跑完再拉一次，
+    // 否则「继续观看」的进度条和排序会停在退出前的状态。StateFlow 带当前值，
+    // 写完成时首页还在 stopped 也没关系，回到前台会拿到最新值补刷。
+    val writeTick by AppContainer.playbackWrites.collectAsStateWithLifecycle()
+    LaunchedEffect(writeTick) {
+        if (writeTick > 0) vm.refreshContinueWatching()
+    }
+
     // 继续观看被重排后，横向列表要回到最左端（LazyRow 会按 key 保住滚动位置）
     val continueListState = rememberLazyListState()
     val headGuid = state.continueWatching.firstOrNull()?.guid

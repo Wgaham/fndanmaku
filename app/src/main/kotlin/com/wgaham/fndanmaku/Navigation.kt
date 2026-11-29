@@ -266,7 +266,7 @@ private fun BottomTabs(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TabItem("首页", homeSelected, Modifier.weight(1f), onSelectHome)
+                TabItem("影视", homeSelected, Modifier.weight(1f), onSelectHome)
                 TabItem("我的", mineSelected, Modifier.weight(1f), onSelectMine)
             }
         }

@@ -66,7 +66,11 @@ android {
       // 显示名走 app/src/debug/res/values/strings.xml 的资源覆盖，不在这里 resValue
     }
     release {
-      isMinifyEnabled = false
+      // 2026-11-29 开启：加 material-icons-extended 后未用的图标全部进包（+10MB），
+      // 靠 R8 裁掉。mpv 是 JNI，靠 app/proguard-rules.pro 里的整包 keep 保住。
+      // 开混淆后必须重跑一轮全链路回归（登录/浏览/详情/播放/弹幕/设置）。
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("release")
     }
@@ -113,6 +117,10 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
+  // 图标库（2026-11-29 用户同意放宽"不加依赖"红线）：已看标记用 Icons.Filled.Check。
+  // 这个制品很大（上千个图标类），但 release 已开 R8（isMinifyEnabled=true），未用到的会被裁掉；
+  // debug 包不受影响，仍会全量进包（APK 约 +10MB，只在开发机上）。
+  implementation(libs.androidx.compose.material.icons.extended)
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
   // Instrumented tests

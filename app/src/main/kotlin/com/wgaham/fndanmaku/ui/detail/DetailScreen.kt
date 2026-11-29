@@ -1,6 +1,8 @@
 package com.wgaham.fndanmaku.ui.detail
 
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,17 +25,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,8 +101,30 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
         if (firstResume) firstResume = false else vm.refreshEpisodes()
     }
 
+    // 播放页把进度 / 已看状态**写完**之后的信号（2026-11-29）。
+    // 光靠上面的 ON_RESUME 不够：那两笔写入是异步发出的，生命周期回调往往先到，
+    // 拉回来的是退出前的旧数据 → 看起来"返回后不刷新"。这里等信号到了再拉一次。
+    // StateFlow 有当前值，所以哪怕写完成时详情页还在 stopped（收起状态），回到前台也会补一次。
+    val writeTick by AppContainer.playbackWrites.collectAsStateWithLifecycle()
+    LaunchedEffect(writeTick) {
+        if (writeTick > 0) vm.refreshEpisodes()
+    }
+
     // 简介弹窗：null = 关着；非 null 就是弹窗正文（剧集简介和单集简介共用这一个弹窗）
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    // 「标记整季已看」确认框（2026-11-29）：该操作会清空本季全部集的播放进度且不可恢复，
+    // 见 docs/fnos-protocol.md §4 结论 2，必须先问一次。取消标记不弹（只是把 watched 置 0）。
+    var pendingWatched by remember { mutableStateOf(false) }
+
+    // 标记失败的一次性提示
+    val watchedError = state.watchedError
+    LaunchedEffect(watchedError) {
+        if (watchedError != null) {
+            Toast.makeText(context, watchedError, Toast.LENGTH_SHORT).show()
+            vm.clearWatchedError()
+        }
+    }
 
     // 续播目标：有进度的那一集里集号最大的；都没进度就第一集；没有集（电影）就是条目自己。
     // 播放按钮跟着它走。
@@ -150,7 +179,8 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
                     )
                 }
 
-                // 播放入口（参考图正中那颗大胶囊）。右侧的下载/投屏两颗圆按钮按需求不做。
+                // 播放入口（参考图正中那颗大胶囊）。右侧的下载/投屏两颗圆按钮按需求不做，
+                // 只在右侧放一颗「整季已看」眼睛（2026-11-29）。
                 item {
                     PlayBar(
                         label = when {
@@ -161,6 +191,16 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
                             else -> "播放  第 ${resumeEp.episode_number} 集"
                         },
                         onPlay = { context.startActivity(PlayerActivity.intent(context, playGuid)) },
+                        // 只有真正的「季」才给整季标记；电影没有季这一层，也就不做"整部已看"
+                        watched = state.seasonWatched.takeIf { state.seasons.isNotEmpty() },
+                        watchedBusy = state.watchedApplying,
+                        onToggleWatched = {
+                            if (state.seasonWatched) {
+                                vm.setSeasonWatched(false)
+                            } else {
+                                pendingWatched = true
+                            }
+                        },
                     )
                 }
 
@@ -217,6 +257,9 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
                     item {
                         EpisodeCardRow(
                             episodes = state.episodes,
+                            applying = state.episodeApplying,
+                            // 单集标记不弹确认框：只清这一集自己的进度（整季才弹，那会一次清整季）
+                            onToggleWatched = { vm.setEpisodeWatched(it, it.watched != 1) },
                             onPlay = { context.startActivity(PlayerActivity.intent(context, it)) },
                             onMore = { ep ->
                                 dialog = ep.title.ifBlank { "第 ${ep.episode_number} 集" } to ep.overview
@@ -249,6 +292,30 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
 
     dialog?.let { (title, text) ->
         OverviewDialog(title = title, text = text) { dialog = null }
+    }
+
+    // 「标记整季已看」确认框：服务端会级联整季并清空每集进度（不可恢复），所以必须问一次
+    if (pendingWatched) {
+        AlertDialog(
+            onDismissRequest = { pendingWatched = false },
+            title = { Text("标记整季为已看？", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "会把本季全部 ${state.episodes.size} 集标记为已看，" +
+                        "并清空它们的播放进度，取消标记也不会恢复。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingWatched = false
+                    vm.setSeasonWatched(true)
+                }) { Text("标记") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWatched = false }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -336,24 +403,78 @@ private fun Hero(
 }
 
 /**
- * 播放入口：胶囊按钮（参考图里右侧那两颗圆按钮不做）。
+ * 播放入口：胶囊按钮 + 右侧一颗「整季已看」眼睛（参考图里另两颗下载/投屏按钮不做）。
  *
  * 宽度上限 [PLAY_BAR_MAX_WIDTH]（2026-11-08）：手机竖屏可用宽 392−32=360dp，上限刚好等于可用宽，
  * 观感与"整宽胶囊"完全一致；平板横屏（可用 928dp）不再拉成一条横贯屏幕的长条，按参考图靠左放。
+ * 2026-11-29 起胶囊右侧固定留给眼睛按钮（[WATCHED_BTN_SIZE] + 8dp 间距），胶囊本身按剩余宽度自适应。
+ *
+ * @param watched null = 不显示眼睛（电影/单集没有"季"这一层）
  */
 @Composable
-private fun PlayBar(label: String, onPlay: () -> Unit) {
+private fun PlayBar(
+    label: String,
+    onPlay: () -> Unit,
+    watched: Boolean?,
+    watchedBusy: Boolean,
+    onToggleWatched: () -> Unit,
+) {
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Button(
-            onClick = onPlay,
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier
-                .widthIn(max = PLAY_BAR_MAX_WIDTH)
-                .fillMaxWidth()
-                .height(46.dp),
+        Row(
+            modifier = Modifier.widthIn(max = PLAY_BAR_MAX_WIDTH).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("▶  $label", style = MaterialTheme.typography.titleMedium)
+            Button(
+                onClick = onPlay,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(WATCHED_BTN_SIZE),
+            ) {
+                Text("▶  $label", style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            }
+            if (watched != null) {
+                WatchedButton(
+                    watched = watched,
+                    busy = watchedBusy,
+                    onClick = onToggleWatched,
+                )
+            }
         }
+    }
+}
+
+/** 播放胶囊与眼睛按钮共用高度，保证两条边齐平 */
+private val WATCHED_BTN_SIZE = 46.dp
+
+/**
+ * 整季已看开关（2026-11-29）：未看 = 空心圆钮 + 灰勾，已看 = 主色实心圆 + 反色勾。
+ *
+ * 图标统一成对勾（`Icons.Filled.Check`），与选集卡片封面上的单集角标同一套语汇——
+ * 原来这里用的是 `Visibility` 眼睛，两处一起看像两种功能（2026-11-29 用户要求对齐）。
+ */
+@Composable
+private fun WatchedButton(watched: Boolean, busy: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val bg = if (watched) cs.primary else Color.Transparent
+    val fg = if (watched) cs.onPrimary else cs.onSurface
+    val borderColor = if (watched) cs.primary else cs.onSurface.copy(alpha = 0.28f)
+    Box(
+        modifier = Modifier
+            .size(WATCHED_BTN_SIZE)
+            .clip(CircleShape)
+            .background(bg)
+            .border(1.dp, borderColor, CircleShape)
+            .clickable(enabled = !busy, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Check,
+            contentDescription = if (watched) "取消本季已看" else "标记本季已看",
+            tint = if (busy) fg.copy(alpha = 0.4f) else fg,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }
 
@@ -474,10 +595,14 @@ private fun OverviewDialog(title: String, text: String, onDismiss: () -> Unit) {
 /**
  * 图文模式的横向卡片行。
  * ⚠️ 横向 LazyRow 必须给固定高度（AGENTS.md「列表性能约定」），改卡片内部排版要同步改 EPISODE_ROW_HEIGHT。
+ *
+ * @param applying 正在请求中的集 guid（只有被点的那几张卡会禁用角标）
  */
 @Composable
 private fun EpisodeCardRow(
     episodes: List<PlayListItem>,
+    applying: Set<String>,
+    onToggleWatched: (PlayListItem) -> Unit,
     onPlay: (String) -> Unit,
     onMore: (PlayListItem) -> Unit,
 ) {
@@ -490,6 +615,8 @@ private fun EpisodeCardRow(
             EpisodeCard(
                 number = ep.episode_number.takeIf { it > 0 } ?: (index + 1),
                 ep = ep,
+                applying = ep.guid in applying,
+                onToggleWatched = { onToggleWatched(ep) },
                 onPlay = { onPlay(ep.guid) },
                 onMore = { onMore(ep) },
             )
@@ -497,8 +624,27 @@ private fun EpisodeCardRow(
     }
 }
 
+/**
+ * 单集卡片。已看态由 [PlayListItem.watched] 决定（0/1 整数，服务端字段）。
+ *
+ * 已看的两处视觉（2026-11-29 用户改定）：
+ * ① 封面左上角 22dp 圆角标：未看 = 半透明黑底 + 白色细圆环（**必须常驻**，否则用户不知道这里能点）；
+ *    已看 = 主色实心圆 + 白勾。
+ * ② 封面压一层 45% 黑罩 + 集名转灰：一横排扫过去，看完的卡是暗的，比只靠一个小勾好认
+ *    （Netflix / 爱奇艺同一套做法）。已看同时不画进度条——服务端标记会清空 `ts`，本来就没有进度。
+ *
+ * 角标热区 36dp（视觉 22dp），压在封面**上层**并自己 clickable，所以不会顺带触发"点封面起播"。
+ */
 @Composable
-private fun EpisodeCard(number: Int, ep: PlayListItem, onPlay: () -> Unit, onMore: () -> Unit) {
+private fun EpisodeCard(
+    number: Int,
+    ep: PlayListItem,
+    applying: Boolean,
+    onToggleWatched: () -> Unit,
+    onPlay: () -> Unit,
+    onMore: () -> Unit,
+) {
+    val watched = ep.watched == 1
     // 2026-11-08 用户改定：**只有封面图能点起播**。原来整张 Column 挂 clickable，
     // 点集名/简介/时长都会跳播放页，误触太多（尤其简介文字少、没「更多」时）。
     // 现在 Column 不挂任何点击，点击语义全部交给封面那一层。
@@ -511,6 +657,9 @@ private fun EpisodeCard(number: Int, ep: PlayListItem, onPlay: () -> Unit, onMor
                 .clickable(onClick = onPlay),
         ) {
             PosterImage(ep.poster, Modifier.fillMaxSize())
+            if (watched) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
+            }
             // 清晰度角标（实测 media_stream.resolutions = ["1080p"]）
             ep.media_stream.resolutions.firstOrNull()?.takeIf { it.isNotBlank() }?.let { res ->
                 Text(
@@ -526,7 +675,7 @@ private fun EpisodeCard(number: Int, ep: PlayListItem, onPlay: () -> Unit, onMor
                 )
             }
             // 观看进度条：与首页「继续观看」同一套（3dp 主色条贴在封面底边）
-            if (ep.duration > 0 && ep.ts > 0) {
+            if (ep.duration > 0 && ep.ts > 0 && !watched) {
                 LinearProgressIndicator(
                     progress = { (ep.ts / ep.duration).toFloat().coerceIn(0f, 1f) },
                     modifier = Modifier
@@ -536,11 +685,18 @@ private fun EpisodeCard(number: Int, ep: PlayListItem, onPlay: () -> Unit, onMor
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
+            EpisodeWatchedBadge(
+                watched = watched,
+                busy = applying,
+                onClick = onToggleWatched,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
         }
         Text(
             "$number. ${ep.title.ifBlank { "第 $number 集" }}",
             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-            color = Color.White,
+            // 已看的集名转灰，与封面的暗化配套
+            color = if (watched) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
             // 固定占两行高度：集名只有一行时也把第二行留空，下面的简介才能横向对齐（2026-11-03 用户要求）
             minLines = 2,
             maxLines = 2,
@@ -571,6 +727,57 @@ private fun EpisodeCard(number: Int, ep: PlayListItem, onPlay: () -> Unit, onMor
     }
 }
 
+/**
+ * 集卡片封面左上角的已看角标（2026-11-29）。
+ *
+ * 两态：未看 = 半透明黑底 + 白色细圆环；已看 = 主色实心圆 + 白勾。
+ * 未看也常驻显示，是为了"可发现"——纯 hover/长按入口等于没有入口。
+ *
+ * 触控热区 [EPISODE_BADGE_TOUCH] 比视觉 22dp 大一圈（Android 建议 44dp，这里受 88dp 封面高度
+ * 限制取 36），保证在小卡上也不难按；热区自己 clickable，压在封面上层，不会连带起播。
+ */
+@Composable
+private fun EpisodeWatchedBadge(
+    watched: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .size(EPISODE_BADGE_TOUCH)
+            .clickable(
+                enabled = !busy,
+                onClickLabel = if (watched) "取消本集已看" else "标记本集已看",
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(EPISODE_BADGE_SIZE)
+                .clip(CircleShape)
+                .background(if (watched) cs.primary.copy(alpha = if (busy) 0.5f else 1f) else Color.Black.copy(alpha = 0.35f))
+                .border(
+                    width = 1.5.dp,
+                    color = if (watched) Color.Transparent else Color.White.copy(alpha = 0.55f),
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (watched) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = null,
+                    tint = cs.onPrimary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
+}
+
 /** 顶部大图区高度（含状态栏区域——图要顶到屏幕最上沿） */
 private val HERO_HEIGHT = 240.dp
 
@@ -584,4 +791,8 @@ private val SCORE_COLOR = Color(0xFFFFC845)
  */
 private val EPISODE_CARD_WIDTH = 156.dp
 private val EPISODE_THUMB_HEIGHT = 88.dp
+
+/** 集卡片已看角标：视觉直径 / 触控热区（见 [EpisodeWatchedBadge]）。改这两个值不用动行高。 */
+private val EPISODE_BADGE_SIZE = 22.dp
+private val EPISODE_BADGE_TOUCH = 36.dp
 private val EPISODE_ROW_HEIGHT = 205.dp

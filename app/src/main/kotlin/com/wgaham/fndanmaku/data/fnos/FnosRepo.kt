@@ -218,6 +218,19 @@ class FnosRepo(
     suspend fun continueWatching(): List<PlayListItem> = exec { it.playList() } ?: emptyList()
 
     /**
+     * 标记 / 取消已看（2026-11-29 实证）。
+     *
+     * ⚠️ 传**季** guid 时服务端会级联到该季全部集，并把每集的 `ts`（播放进度）清零；
+     * 取消标记只把 `watched` 置回 0，**进度不会恢复**。调用方必须先让用户确认。
+     * 详见 docs/fnos-protocol.md §4 结论 2。
+     */
+    suspend fun setWatched(guid: String, watched: Boolean) {
+        exec { api ->
+            if (watched) api.markWatched(WatchedReq(guid)) else api.unmarkWatched(WatchedReq(guid))
+        }
+    }
+
+    /**
      * 全局搜索（2026-11-05 实测 `/search/list?q=`）：返回体 `data` 直接是条目数组，
      * 字段与 `item/list` 相同（含 poster/tv_title/episode_number）。
      * 服务端是**模糊匹配**（搜"天才"会连"生活大爆炸"一起出来），不做本地二次过滤。

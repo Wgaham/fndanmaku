@@ -84,7 +84,9 @@ class PlayerActivity : ComponentActivity() {
     override fun onStop() {
         // 退到后台就暂停，顺手补一次进度（需求 C8）
         controller.setPaused(true)
-        vm.reportOnExit()
+        // isFinishing = 真的退出播放页（返回/左箭头），此时若已播到 95% 以上会顺带标记已看；
+        // 只是切到后台（按 Home / 锁屏）不算"看完"，不标记
+        vm.reportOnExit(finishing = isFinishing)
         super.onStop()
     }
 

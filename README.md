@@ -24,7 +24,7 @@
 
 - Android 8.0（API 26）及以上，仅 `arm64-v8a`（硬解链路依赖 API 26 的 `AImageReader`）
 - 一台开启影视服务的飞牛 NAS（本项目只对接其私有 API）
-- 构建：JDK 17、Android SDK Platform 37、AGP 9.0、Gradle Wrapper
+- 构建：JDK 17、Android SDK Platform 37、AGP 9.5、Gradle 9.8.2（wrapper 已固定版本与校验和）
 
 ## 构建
 
