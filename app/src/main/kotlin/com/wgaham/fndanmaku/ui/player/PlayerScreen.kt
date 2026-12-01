@@ -68,6 +68,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wgaham.fndanmaku.data.danmu.AnimeItem
 import com.wgaham.fndanmaku.data.danmu.BangumiEpisode
+import com.wgaham.fndanmaku.data.fnos.PlayListItem
 import com.wgaham.fndanmaku.ui.component.LoadingSpinner
 import com.wgaham.fndanmaku.ui.component.PosterImage
 import com.wgaham.fndanmaku.ui.component.SeekBar
@@ -391,6 +392,7 @@ fun PlayerScreen(
             EpisodePanel(
                 state = state,
                 onDismiss = { showEpisodes = false },
+                onRefresh = vm::refreshEpisodes,
                 onSelect = { guid ->
                     showEpisodes = false
                     vm.playEpisode(guid)
@@ -491,14 +493,28 @@ private fun ResumeCard(fromSec: Float, onRestart: () -> Unit) {
 
 /**
  * 选集浮窗（C9）：对齐 `docs/ui/选集界面.jpg` 的右侧浮层——
- * 缩略图 + 集号标题 + 时长，当前集用主色标「播放中」。
+ * 缩略图 + 集号标题 + 时长，右侧尾部标该集状态（2026-12-01）：
+ *
+ * - 当前集 → 「播放中」（主色）
+ * - 有进度 → 「已看 45%」
+ * - 手动标过 → 「已观看」
+ * - 其余   → 「未观看」
+ *
+ * 状态文字与「播放中」共用同一个位置（时长右侧），所以底部这一行永远只有"时长 + 状态"两段，
+ * 不会因为多一列而挤掉标题。详见 [episodeStatusLabel]。
  */
 @Composable
 private fun EpisodePanel(
     state: PlayerUiState,
     onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
+    // 每次打开浮窗都重拉一次本季集列表（2026-12-01 用户要求）。
+    // 本地快照的 ts/watched 会过期（连播几集后"上一集"还显示未观看），内网请求几十毫秒，
+    // 直接以服务端为准最省心。key 用 Unit：浮窗关掉就离开组合，下次打开必然重跑。
+    LaunchedEffect(Unit) { onRefresh() }
+
     // 打开浮窗时把"当前播放集"滚到视口正中（2026-11-05 用户要求）。
     // 先 scrollToItem 保证它在视口内，等一帧量到真实行高，再补一个居中偏移——
     // 行高随标题一行/两行变化，写死高度算不准。
@@ -520,17 +536,47 @@ private fun EpisodePanel(
     SidePanel(title = state.seriesTitle.ifBlank { "选集" }, onDismiss = onDismiss) {
         LazyColumn(Modifier.fillMaxSize(), state = listState) {
             itemsIndexed(state.episodes) { index, ep ->
+                val current = index == state.currentIndex
                 EpisodeRow(
                     number = ep.episode_number.takeIf { it > 0 } ?: (index + 1),
                     title = ep.title.ifBlank { "第 ${index + 1} 集" },
                     poster = ep.poster,
                     duration = ep.duration,
-                    current = index == state.currentIndex,
+                    current = current,
+                    // 「播放中」占用同一个位置：当前集正在播，它的进度条就在屏幕上，不需要再写百分比
+                    status = if (current) "播放中" else episodeStatusLabel(ep),
+                    statusColor = when {
+                        current -> MaterialTheme.colorScheme.primary
+                        // 有进度是这行里最有用的信息，比"已观看/未观看"亮一档
+                        ep.watched != 1 && ep.ts > 0 && ep.duration > 0 -> Color.White.copy(alpha = 0.75f)
+                        ep.watched == 1 -> Color.White.copy(alpha = 0.55f)
+                        else -> Color.White.copy(alpha = 0.45f)
+                    },
                     onClick = { onSelect(ep.guid) },
                 )
             }
         }
     }
+}
+
+/**
+ * 选集浮窗里每集的状态文案（2026-12-01）。
+ *
+ * 优先级：**已观看 > 有进度 > 未观看**。
+ * - `watched == 1` → 「已观看」（服务端手动标记的，且标记时 `ts` 已被清零）
+ * - `ts > 0` 且有 `duration` → 「已看 45%」，四舍五入取整（`ts/duration`）
+ * - 其余 → 「未观看」
+ *
+ * 数据来自进入播放页时拉的那份 `episode/list`，播放期间不会变（当前集显示「播放中」，不看这个）。
+ */
+private fun episodeStatusLabel(ep: PlayListItem): String {
+    if (ep.watched == 1) return "已观看"
+    val dur = ep.duration
+    if (ep.ts > 0 && dur > 0) {
+        val pct = ((ep.ts / dur) * 100).roundToInt().coerceIn(0, 100)
+        return "已看 $pct%"
+    }
+    return "未观看"
 }
 
 @Composable
@@ -540,6 +586,8 @@ private fun EpisodeRow(
     poster: String,
     duration: Double,
     current: Boolean,
+    status: String,
+    statusColor: Color,
     onClick: () -> Unit,
 ) {
     val titleColor = if (current) MaterialTheme.colorScheme.primary else Color.White
@@ -570,15 +618,13 @@ private fun EpisodeRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White.copy(alpha = 0.6f),
                 )
-                // 只标当前集，未看/已看不做（watched 字段实测不可靠，2026-11-01 砍掉）
-                if (current) {
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "播放中",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusColor,
+                    maxLines = 1,
+                )
             }
         }
     }

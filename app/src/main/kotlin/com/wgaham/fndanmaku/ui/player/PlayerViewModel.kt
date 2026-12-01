@@ -59,6 +59,8 @@ data class PlayerUiState(
     val episodes: List<PlayListItem> = emptyList(),
     /** 当前集在 episodes 里的下标，-1 表示没找到 */
     val currentIndex: Int = -1,
+    /** 本季 guid（`play/info` 的 `parent_guid`），选集浮窗每次打开时用它重拉最新状态（2026-12-01） */
+    val seasonGuid: String = "",
     /** 弹幕匹配结果：0 表示未匹配 */
     val danmuEpisodeId: Int = 0,
     /** 弹幕面板里显示的一行说明（命中来源 / 条数 / 失败原因） */
@@ -450,7 +452,7 @@ class PlayerViewModel(
     /** play/info.parent_guid 实测是**季** guid，用它调 episode/list 拿回本季全部集（2026-11-01 探针验证） */
     private fun loadEpisodes(info: PlayInfo, guid: String) {
         if (info.parent_guid.isBlank()) {
-            _state.update { it.copy(episodes = emptyList(), currentIndex = -1) }
+            _state.update { it.copy(episodes = emptyList(), currentIndex = -1, seasonGuid = "") }
             return
         }
         viewModelScope.launch {
@@ -458,7 +460,38 @@ class PlayerViewModel(
                 .getOrDefault(emptyList())
                 .sortedBy { it.episode_number }
             val index = list.indexOfFirst { it.guid == guid }
-            _state.update { it.copy(episodes = list, currentIndex = index) }
+            _state.update {
+                it.copy(episodes = list, currentIndex = index, seasonGuid = info.parent_guid)
+            }
+        }
+    }
+
+    /**
+     * 静默重拉本季集列表（2026-12-01）：选集浮窗**每次打开**时调一次。
+     *
+     * 为什么不在本地维护状态：`episodes` 是进播放页那一刻的快照，连播几集后"上一集"的
+     * `ts` / `watched` 都已经过期，浮窗会把它显示成「未观看」。本项目只在内网用，
+     * 一次 `episode/list` 几十毫秒，重拉比在本地猜状态可靠得多，也不用维护三处写入点。
+     *
+     * 三个约束：
+     * - **不清空、不动 loading**：清空会让浮窗先闪一下空白再回来
+     * - **按 guid 重算 currentIndex**：请求期间可能已经换集（自动连播），直接用旧下标会错位
+     * - **失败就保持原样**：打开浮窗顺手刷新失败，不该把已有列表弄没
+     */
+    fun refreshEpisodes() {
+        val season = _state.value.seasonGuid
+        if (season.isBlank()) return
+        viewModelScope.launch {
+            val list = runCatching { repo.episodes(season) }
+                .getOrNull()
+                ?.sortedBy { it.episode_number }
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@launch
+            _state.update { st ->
+                val playingGuid = st.episodes.getOrNull(st.currentIndex)?.guid
+                val found = if (playingGuid != null) list.indexOfFirst { it.guid == playingGuid } else -1
+                st.copy(episodes = list, currentIndex = if (found >= 0) found else st.currentIndex)
+            }
         }
     }
 

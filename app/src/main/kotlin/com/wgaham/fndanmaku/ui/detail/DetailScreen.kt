@@ -627,9 +627,9 @@ private fun EpisodeCardRow(
 /**
  * 单集卡片。已看态由 [PlayListItem.watched] 决定（0/1 整数，服务端字段）。
  *
- * 已看的两处视觉（2026-11-29 用户改定）：
- * ① 封面左上角 22dp 圆角标：未看 = 半透明黑底 + 白色细圆环（**必须常驻**，否则用户不知道这里能点）；
- *    已看 = 主色实心圆 + 白勾。
+ * 已看的两处视觉（2026-11-29 定，2026-12-01 调整）：
+ * ① 封面**右上角** 22dp 圆角标，两态与整季按钮对齐：未看 = 空心圆 + 半透明勾，
+ *    已看 = 主色实心圆 + 反色勾（**必须常驻**，否则用户不知道这里能点）；
  * ② 封面压一层 45% 黑罩 + 集名转灰：一横排扫过去，看完的卡是暗的，比只靠一个小勾好认
  *    （Netflix / 爱奇艺同一套做法）。已看同时不画进度条——服务端标记会清空 `ts`，本来就没有进度。
  *
@@ -689,7 +689,7 @@ private fun EpisodeCard(
                 watched = watched,
                 busy = applying,
                 onClick = onToggleWatched,
-                modifier = Modifier.align(Alignment.TopStart),
+                modifier = Modifier.align(Alignment.TopEnd),
             )
         }
         Text(
@@ -728,11 +728,15 @@ private fun EpisodeCard(
 }
 
 /**
- * 集卡片封面左上角的已看角标（2026-11-29）。
+ * 集卡片封面右上角的已看角标（2026-11-29，2026-12-01 移到右上 + 未看态改空心勾）。
  *
- * 两态：未看 = 半透明黑底 + 白色细圆环；已看 = 主色实心圆 + 白勾。
- * 未看也常驻显示，是为了"可发现"——纯 hover/长按入口等于没有入口。
+ * 两态与播放按钮右侧的**整季**按钮严格对齐（同一套"圆 + 对勾"语汇）：
+ * - 未看：空心圆（白色细描边）+ 半透明勾
+ * - 已看：主色实心圆 + 反色勾
+ * 两者底色不同是因为背景不同：整季按钮在页面底色上，角标压在剧照上，所以这里用半透明黑底
+ * + 白色描边/白勾保证对比度。
  *
+ * 位置在**右上角**：右下被清晰度角标（`1080p`）占着，底边是进度条，上方才是干净区域。
  * 触控热区 [EPISODE_BADGE_TOUCH] 比视觉 22dp 大一圈（Android 建议 44dp，这里受 88dp 封面高度
  * 限制取 36），保证在小卡上也不难按；热区自己 clickable，压在封面上层，不会连带起播。
  */
@@ -758,7 +762,10 @@ private fun EpisodeWatchedBadge(
             modifier = Modifier
                 .size(EPISODE_BADGE_SIZE)
                 .clip(CircleShape)
-                .background(if (watched) cs.primary.copy(alpha = if (busy) 0.5f else 1f) else Color.Black.copy(alpha = 0.35f))
+                .background(
+                    if (watched) cs.primary.copy(alpha = if (busy) 0.5f else 1f)
+                    else Color.Black.copy(alpha = 0.35f)
+                )
                 .border(
                     width = 1.5.dp,
                     color = if (watched) Color.Transparent else Color.White.copy(alpha = 0.55f),
@@ -766,14 +773,13 @@ private fun EpisodeWatchedBadge(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            if (watched) {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = null,
-                    tint = cs.onPrimary,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
+            Icon(
+                imageVector = Icons.Filled.Check,
+                contentDescription = null,
+                // 未看的勾要半透明：不抢眼但仍看得出"点它=标记已看"，与整季按钮的灰勾同义
+                tint = if (watched) cs.onPrimary else Color.White.copy(alpha = if (busy) 0.3f else 0.7f),
+                modifier = Modifier.size(13.dp),
+            )
         }
     }
 }
