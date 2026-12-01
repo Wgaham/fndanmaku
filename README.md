@@ -1,30 +1,39 @@
 # 肥牛Player
 
-**飞牛影视（FNOS）**的第三方 Android 播放器，主要是为了弹幕看番。
+一个全程用 Vibe Coding 写出来的**飞牛影视**第三方 Android 播放器，做它的初衷很简单：看番的时候有弹幕。
 
-## 功能
+## 相比同类项目的特点
 
-- **媒体库**：登录、媒体库网格、搜索、条目详情、季/集列表、页内换集
-- **播放**：libmpv（`gpu-next` + MediaCodec 硬解）、倍速、字幕/音轨切换、断点续播、片尾自动连播、手势调亮度/音量/进度
-- **弹幕**：弹弹play中转拉取、danmu_api 兜底；自绘引擎，滚动/顶部/底部、按行避让、顶部与滚动穿插占用；手动匹配可作用于整季
-- **缓存**：面向 NAS 硬盘休眠设计的读取节律（2 分钟前向窗口 + 1 分钟低水位，周期性大块读）
-- **本地数据**：弹幕映射/季绑定/偏移、字幕偏好，均为文件 + DataStore，无数据库
+- **完整对接飞牛影视协议**：媒体库、详情、选集、播放进度、已看标记都走飞牛自己的接口，界面参考官方客户端。
+- **ASS 特效字幕**：以 libmpv 为播放核心，内置 libass 字幕渲染，能还原字幕组的特效排版（定位、旋转、渐变等）。
+- **弹幕**：两种来源——经 NipaPlay 中转拉弹弹play，或自建 danmu_api 直连；自绘渲染引擎，支持滚动 / 顶部 / 底部、按行避让、顶部与滚动穿插占用，手动匹配可以整季批量应用。
+
+## 下载
+
+[最新版本](https://github.com/Wgaham/fndanmaku/releases/latest)（APK 约 46 MB，仅 `arm64-v8a`）
 
 ## 技术栈
 
 | 层 | 选型 |
-|---|---|
+| --- | --- |
 | UI | Jetpack Compose（BOM 2026.03）、Material3、Navigation3 |
 | 语言 | Kotlin 2.3，coroutines / StateFlow |
 | 网络 | Retrofit + OkHttp + kotlinx.serialization |
 | 播放 | libmpv（`mpv-android` AAR，仅 arm64） |
 | 图片 / 偏好 | Coil 3、DataStore Preferences |
 
-## 环境要求
+## 运行要求
 
 - Android 8.0（API 26）及以上，仅 `arm64-v8a`（硬解链路依赖 API 26 的 `AImageReader`）
 - 一台开启影视服务的飞牛 NAS（本项目只对接其私有 API）
-- 构建：JDK 17、Android SDK Platform 37、AGP 9.5、Gradle 9.8.2（wrapper 已固定版本与校验和）
+
+## 弹幕怎么用
+
+1. 首次启动填写 NAS 地址（形如 `http://192.168.1.10:5666`）和账号密码登录。后续计划支持 FN Connect 登录。
+2. 选一条弹幕来源：
+   - **中转（推荐，免搭建）**：先[下载弹弹play 客户端](https://gitee.com/xyoye/DanDanPlayForAndroid/releases)注册一个弹弹play 账号；回到本应用「设置 → 弹幕服务 → nipaplay 中转」，用同一个账号密码登录。中转网关内置，不用填地址。
+   - **自建（进阶）**：自行部署 [danmu_api](https://github.com/huangxd-/danmu_api)，再在本应用「设置 → 弹幕服务 → danmu_api」里填服务地址。
+   - 两条都配了会先用 danmu_api，失败再降级到中转。
 
 ## 构建
 
@@ -33,15 +42,10 @@
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
+- 环境：JDK 17、Android SDK Platform 37、AGP 9.5、Gradle 9.8.2（wrapper 已固定版本与校验和）
 - debug 包名带 `.debug` 后缀，可与 release 共存
 - release 签名**不写在仓库里**：在 `local.properties` 配置 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`，缺省时 release 走未签名流程
 - 版本号单一事实源为根目录 `version.properties`
-
-## 使用
-
-1. 首次启动填写 NAS 地址（形如 `http://192.168.1.10:5666`）与账号密码；
-2. 弹幕默认走弹弹play中转通道，需要填写弹弹play账号，需要 danmu_api 时在设置里填服务地址；
-3. 播放页点 ⓘ 可看缓存/解码/轨道的实时信息。
 
 ## 致谢
 
