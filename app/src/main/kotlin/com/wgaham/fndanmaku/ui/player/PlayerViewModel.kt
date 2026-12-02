@@ -23,6 +23,9 @@ import com.wgaham.fndanmaku.data.fnos.FnosRepo
 import com.wgaham.fndanmaku.data.fnos.PlayInfo
 import com.wgaham.fndanmaku.data.fnos.PlayListItem
 import com.wgaham.fndanmaku.data.fnos.SubtitleStream
+import com.wgaham.fndanmaku.player.HWDEC_AUTO
+import com.wgaham.fndanmaku.player.HWDEC_COPY_ONLY
+import com.wgaham.fndanmaku.player.HWDEC_SOFT_ONLY
 import com.wgaham.fndanmaku.player.MpvController
 import com.wgaham.fndanmaku.player.MpvTrack
 import com.wgaham.fndanmaku.player.StatSection
@@ -41,6 +44,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
+
+/**
+ * 解码档位（2026-12-02）。
+ *
+ * 只用于信息浮窗里的**临时**切换：解决"解码器不报错但画面错"（绿屏/花屏/色块）这种
+ * 自动降级链管不到的情况。**不持久化**——退出播放页即回 [AUTO]，
+ * 因为场景是"这一部片有问题"，而不是"这台机器要一直软解"（4K HEVC 软解多半跑不动）。
+ */
+enum class HwdecMode(val value: String) {
+    AUTO(HWDEC_AUTO),
+    COPY(HWDEC_COPY_ONLY),
+    SOFT(HWDEC_SOFT_ONLY),
+}
 
 data class PlayerUiState(
     val loading: Boolean = true,
@@ -70,7 +86,11 @@ data class PlayerUiState(
     val danmuLoading: Boolean = false,
     /** 弹幕开关：关 = secondary-sid 置 0，不重转 */
     val danmuEnabled: Boolean = true,
-    /** 当前生效的时间轴偏移（match 的 shift + 手动校准），>0 表示弹幕整体延后 */
+    /**
+     * 当前生效的时间轴偏移（match 的 shift + 手动校准）。
+     * ⚠️ **数值越大弹幕越早出现**（规划里是 `timeSec - shift`），与字幕 `sub-delay` 的正负方向相反。
+     * UI 上不暴露符号，弹幕面板是「提前 / 延后」两个按钮（2026-12-02）。
+     */
     val danmuShift: Float = 0f,
     val danmuFontSize: Int = 48,
     val danmuOpacity: Float = 1f,
@@ -101,6 +121,8 @@ data class PlayerUiState(
      * 0 = 不显示（没有断点、已经在片头、用户点了「从头开始」或 3s 到了自动收）
      */
     val resumeFrom: Float = 0f,
+    /** 信息浮窗里的解码档位（临时，不持久化）；[HwdecMode.AUTO] = 走 HWDEC 那条自动降级链 */
+    val hwdecMode: HwdecMode = HwdecMode.AUTO,
 ) {
     val hasNext: Boolean get() = currentIndex in 0 until episodes.size - 1
 }
@@ -201,6 +223,34 @@ class PlayerViewModel(
 
     /** 播放信息浮窗的数据源：全部实时从 mpv 属性读，UI 不碰 MPVLib */
     fun stats(): List<StatSection> = controller.stats(lastFileSize)
+
+    /**
+     * 信息浮窗里点「切换解码」：按**当前实际档位**往下降一级，到底后再回到最上面（2026-12-02）。
+     *
+     *     硬解码+（direct） → 硬解码（copy） → 软解码（cpu） → 硬解码+ …
+     *
+     * 起点取 `hwdec-current` 而不是"上次设了什么"：自动链的配置永远是最初那条链，
+     * 但实际可能已经退到 copy 了，按设定值降级会原地不动、看起来像没反应。
+     *
+     * 转回最上面时设回自动链而不是写死 `mediacodec`——个别片源固定 direct 会失败，
+     * 自动链能自己退到 copy，比"点了却播不出画面"稳。用户侧不区分自动/手动，只看到三档循环。
+     */
+    fun cycleHwdec() {
+        if (lastUrl == null) return
+        val next = when (controller.currentHwdec()) {
+            "mediacodec" -> HwdecMode.COPY
+            "mediacodec-copy" -> HwdecMode.SOFT
+            "no" -> HwdecMode.AUTO
+            // 解码器重建中读不到实际值：按上次设定继续降，避免连点时原地打转
+            else -> when (_state.value.hwdecMode) {
+                HwdecMode.AUTO -> HwdecMode.COPY
+                HwdecMode.COPY -> HwdecMode.SOFT
+                HwdecMode.SOFT -> HwdecMode.AUTO
+            }
+        }
+        controller.setHwdec(next.value)
+        _state.update { it.copy(hwdecMode = next) }
+    }
 
     init {
         controller.startPolling(viewModelScope)

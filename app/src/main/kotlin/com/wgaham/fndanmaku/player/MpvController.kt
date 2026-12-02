@@ -14,7 +14,24 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /** 播放信息浮窗里的一行（label + 已格式化好的值） */
-data class StatRow(val label: String, val value: String)
+/**
+ * hwdec 的三档取值（2026-12-02），**顺序即浮窗里点击的降级顺序**：硬解码+ → 硬解码 → 软解码。
+ *
+ * 三档都保留自动降级：第一档是完整链路 `direct→copy→auto-safe`，第二档只是把 direct 摘掉、
+ * 仍留 `auto-safe` 兜底（copy 起不来时自己退软解），第三档才是纯软解。
+ * 这样"手动降一档"只是收窄范围，不会把 mpv 的自救能力一起关掉。
+ *
+ * 提到顶层是为了让 UI 层的 `HwdecMode` 直接引用，不必把 `MpvController` 的 companion 打开成 public
+ * ——那边的注释解释了"为什么 direct 必须写在最前"，改动应该只发生在这一处。
+ */
+const val HWDEC_AUTO = "mediacodec,mediacodec-copy,auto-safe"
+const val HWDEC_COPY_ONLY = "mediacodec-copy,auto-safe"
+const val HWDEC_SOFT_ONLY = "no"
+
+/** 信息浮窗里可点击的行（2026-12-02：目前只有「解码方式」的临时切换） */
+enum class StatAction { CYCLE_HWDEC }
+
+data class StatRow(val label: String, val value: String, val action: StatAction? = null)
 
 /** 播放信息浮窗的一组（视频 / 音频 / 字幕 …） */
 data class StatSection(val title: String, val rows: List<StatRow>)
@@ -80,7 +97,7 @@ class MpvController(private val context: Context) {
          * 所以绿屏/花屏之外的解码错误能自动降级；`vd-lavc-software-fallback` 决定
          * 连续几帧失败才降，见 ensureInit。
          */
-        const val HWDEC = "mediacodec,mediacodec-copy,auto-safe"
+        const val HWDEC = HWDEC_AUTO
 
         /**
          * 硬解白名单。默认值是 `h264,vc1,hevc,vp8,vp9,av1,prores,...`（从 AAR 里 dump 出来的），
@@ -290,6 +307,30 @@ class MpvController(private val context: Context) {
         setPaused(false)
     }
 
+    /**
+     * 改 `hwdec` 档位（2026-12-02）。
+     *
+     * **不能配合 `loadfile` 用**：mpv 改 `hwdec` 本身就会重建视频解码器，再叠一次 loadfile 会
+     * 重开 HTTP 连接、丢掉 demux 缓存，而且 `pendingSeek` 有时在新文件真正就位前就打到旧文件上，
+     * 表现成"切完从头开始播"（2026-12-02 用户实测）。`video-reload` 只重新初始化视频轨，
+     * 播放位置、缓存、暂停态都不动，也没有重连黑屏。
+     */
+    fun setHwdec(value: String) {
+        if (!initialized) return
+        MPVLib.setPropertyString("hwdec", value)
+        MPVLib.command("video-reload")
+    }
+
+    /**
+     * 当前**实际生效**的 hwdec（`hwdec-current`）：`mediacodec` / `mediacodec-copy` / `no`。
+     *
+     * 降级循环要以它为准，不能以"上次设了什么"为准——自动链下设的是 `direct→copy→auto-safe`，
+     * 而实际可能已经退到 copy 了，按设定值再"降一级"会原地不动。
+     * 解码器重建中会返回空串，调用方需要自己兜底。
+     */
+    fun currentHwdec(): String =
+        if (initialized) MPVLib.getPropertyString("hwdec-current").orEmpty() else ""
+
     fun setPaused(paused: Boolean) {
         MPVLib.setPropertyBoolean("pause", paused)
         _paused.value = paused
@@ -465,16 +506,16 @@ class MpvController(private val context: Context) {
         val hwdec = str("hwdec-current").orEmpty()
         // 分辨 direct / copy 是排查硬解实际生效模式的唯一可靠手段（配置值是链路，不是结果）
         val decode = when (hwdec) {
-            "", "no" -> "软解（CPU）"
-            "mediacodec" -> "硬解 HW+（零拷贝）"
-            "mediacodec-copy" -> "硬解 HW（copy）"
-            else -> "硬解（$hwdec）"
+            "", "no" -> "软解码"
+            "mediacodec" -> "硬解码+"
+            "mediacodec-copy" -> "硬解码"
+            else -> "硬解码（$hwdec）"
         }
         val fileSize = int("file-size") ?: fallbackFileSize.takeIf { it > 0 }
         sections += StatSection(
             "播放",
             listOfNotNull(
-                StatRow("解码方式", decode),
+                StatRow("解码方式", decode, StatAction.CYCLE_HWDEC),
                 str("file-format")?.let { StatRow("容器格式", containerLabel(it)) },
                 fileSize?.let { StatRow("文件大小", formatSize(it.toLong())) },
                 double("duration")?.let { StatRow("时长", formatDuration(it)) },
@@ -509,10 +550,13 @@ class MpvController(private val context: Context) {
         }
         videoRows += StatRow("动态范围", dynamicRangeLabel(gamma, primaries, dvProfile))
         pixelFormat?.let { videoRows += StatRow("像素格式", it) }
-        // 位深单独求：HW+ 下没有像素格式（上一行跳过），退而从 `video-codec` 的 profile 名推
-        // （"hevc (Main 10)" → 10）。拿不到就整行不显示，不默认成 8bit（mediacodec 这种硬件表面名推不出来）
-        val bitDepth = pixelFormat?.let { bitDepthOf(it) } ?: codecDesc?.let { bitDepthOfCodec(it) }
-        bitDepth?.let { videoRows += StatRow("位深", "$it bit") }
+        // 位深只从**真实像素格式名**取（`yuv420p10le` / `p010` / `nv12`…）。
+        // HW+ 零拷贝下 mpv 只给硬件表面名（mediacodec）、拿不到像素格式 → 这一行直接不显示。
+        //
+        // 2026-12-02 删掉了原来"从 `video-codec` 的 profile 名反推"的兜底（`hevc (Main 10)` → 10）：
+        // profile 只描述编码档次，跟**实际输出位深**经常对不上（HW+ 下更是由解码器/输出面决定），
+        // 用户实测多次不准。这个面板是拿来看真实情况的，拿不到就不显示，不猜。
+        pixelFormat?.let { bitDepthOf(it) }?.let { videoRows += StatRow("位深", "$it bit") }
         str("video-params/colormatrix")?.let { videoRows += StatRow("色彩矩阵", it) }
         str("video-params/colorlevels")?.let { videoRows += StatRow("量化范围", it) }
         (double("video-bitrate") ?: double("video-bitrate-avg"))?.let {
@@ -561,7 +605,7 @@ class MpvController(private val context: Context) {
         // 而且超出部分不会让 mpv 长时间不读盘。若看到 4~7 分钟，说明 donate / max-back 又被放开了。
         double("demuxer-cache-duration")?.let { miscRows += StatRow("缓存时长", formatDuration(it)) }
         // 这里原来还有一行「硬件解码器」= `hwdec-current` 原值，但它和上面「播放 → 解码方式」
-        // 是同一个属性（那边已经翻译成"硬解 HW+（零拷贝）"），重复且只显示 mediacodec，已删（2026-11-14）
+        // 是同一个属性（那边已经翻译成"硬解码+"），重复且只显示 mediacodec，已删（2026-11-14）
         if (miscRows.isNotEmpty()) sections += StatSection("其他", miscRows)
 
         return sections
@@ -608,31 +652,6 @@ class MpvController(private val context: Context) {
             Regex("p0?10|10le|10be").containsMatchIn(f) -> 10
             f.startsWith("nv12") || f.startsWith("nv21") || f.startsWith("yuv") || f.startsWith("yuva") ||
                 f.startsWith("rgb") || f.startsWith("bgr") || f.startsWith("gray") || f.startsWith("nv") -> 8
-            else -> null
-        }
-    }
-
-    /**
-     * 从 `video-codec` 的 profile 名推位深（2026-11-14）。HW+ 零拷贝下 mpv 只给"硬件表面名"，
-     * 拿不到像素格式，只能用这个兜底。mpv 的取值形如：
-     * `hevc (Main 10)`、`h264 (High 10)`、`vp9 (Profile 2)`、`av1 (High)`、`av1 (Professional)`。
-     *
-     * 只有**带 profile 括号**时才敢把"没提 10/12"的当成 8bit（`hevc (Main)`、`h264 (High)`）；
-     * 光秃秃的 `hevc` 或 `mediacodec` 一律返回 null —— 前者可能是 Main10 也可能不是，不猜。
-     * 这个面板是拿来看真实情况的，宁可少一行，也不显示一个编出来的位深。
-     */
-    private fun bitDepthOfCodec(codec: String): Int? {
-        val c = codec.lowercase()
-        // 1. 明确写了 "10-bit" / "8 bit" 之类，直接用数字
-        Regex("(\\d{1,2})\\s*-?\\s*bit").find(c)?.let { return it.groupValues[1].toIntOrNull() }
-        // 2. ffmpeg 的 profile 名
-        return when {
-            c.contains("main 12") || c.contains("main12") || c.contains("high 12") ||
-                c.contains("professional") -> 12                                    // HEVC Main12 / AV1 Professional
-            c.contains("main 10") || c.contains("main10") || c.contains("high 10") -> 10
-            c.contains("profile 2") || c.contains("profile 3") -> 10                // VP9 10bit
-            c.contains("av1") && c.contains("high") -> 10
-            c.contains('(') -> 8                                                    // 有 profile 却没提 10/12 → Main 档
             else -> null
         }
     }

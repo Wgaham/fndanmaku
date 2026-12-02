@@ -3,6 +3,7 @@ package com.wgaham.fndanmaku.ui.player
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
@@ -75,6 +76,8 @@ import com.wgaham.fndanmaku.ui.component.SeekBar
 import com.wgaham.fndanmaku.player.MpvController
 import com.wgaham.fndanmaku.player.MpvTrack
 import com.wgaham.fndanmaku.player.MpvView
+import com.wgaham.fndanmaku.player.StatAction
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -329,7 +332,7 @@ fun PlayerScreen(
 
         // 播放信息浮窗（2026-11-03）：内容实时从 mpv 属性读，见 MpvController.stats()
         if (showInfo) {
-            InfoPanel(vm = vm, onDismiss = { showInfo = false })
+            InfoPanel(vm = vm, hwdecMode = state.hwdecMode, onDismiss = { showInfo = false })
         }
 
         // 弹幕面板（D6/D7/设置）：同样是同一 window 内的右侧浮层
@@ -640,7 +643,7 @@ private fun EpisodeRow(
  * 拿不到的属性在 `stats()` 里就被过滤掉了，所以这里不需要判空。
  */
 @Composable
-private fun InfoPanel(vm: PlayerViewModel, onDismiss: () -> Unit) {
+private fun InfoPanel(vm: PlayerViewModel, hwdecMode: HwdecMode, onDismiss: () -> Unit) {
     var stats by remember { mutableStateOf(vm.stats()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -648,6 +651,13 @@ private fun InfoPanel(vm: PlayerViewModel, onDismiss: () -> Unit) {
             // `stats()` 一次要读几十个 mpv 属性（同步 JNI），别占着主线程做（2026-11-17）
             stats = withContext(Dispatchers.Default) { vm.stats() }
         }
+    }
+    // 切解码档位要立刻反映，不能等到下一轮 5 秒定时（2026-12-02 用户反馈"点了信息不变"）。
+    // 延后 [HWDEC_SETTLE_MS] 再读：`video-reload` 期间解码器正在重建，`hwdec-current`
+    // 会短暂为空或还是旧值，立刻读反而显示错的档位。
+    LaunchedEffect(hwdecMode) {
+        delay(HWDEC_SETTLE_MS)
+        stats = withContext(Dispatchers.Default) { vm.stats() }
     }
     SidePanel("播放信息", onDismiss = onDismiss) {
         if (stats.isEmpty()) {
@@ -668,8 +678,19 @@ private fun InfoPanel(vm: PlayerViewModel, onDismiss: () -> Unit) {
                     section.rows,
                     key = { _, row -> "${section.title}/${row.label}" },
                 ) { _, row ->
+                    // 「解码方式」这一行可点：按当前实际档位降一级（硬解码+ → 硬解码 → 软解码 → 回硬解码+）
+                    // 其余行 action 为 null，不加点击也不加胶囊，保持原来的纯展示。
+                    val action = row.action
                     Row(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (action == null) Modifier
+                                else Modifier.clickable {
+                                    if (action == StatAction.CYCLE_HWDEC) vm.cycleHwdec()
+                                },
+                            )
+                            .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
                         Text(
@@ -684,6 +705,18 @@ private fun InfoPanel(vm: PlayerViewModel, onDismiss: () -> Unit) {
                             color = Color.White,
                             modifier = Modifier.weight(1f),
                         )
+                        // 常驻胶囊：不做"长按/隐藏入口"，否则没人知道这行能点
+                        if (action != null) {
+                            Text(
+                                "切换解码",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.5f),
+                                modifier = Modifier
+                                    .padding(start = 6.dp)
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -730,8 +763,8 @@ private fun DanmuPanel(
             AdjustRow(
                 title = "字号",
                 value = state.danmuFontSize.toString(),
-                onMinus = { vm.updateStyle(fontSize = (state.danmuFontSize - FONT_STEP).coerceIn(FONT_RANGE)) },
-                onPlus = { vm.updateStyle(fontSize = (state.danmuFontSize + FONT_STEP).coerceIn(FONT_RANGE)) },
+                onLeft = { vm.updateStyle(fontSize = (state.danmuFontSize - FONT_STEP).coerceIn(FONT_RANGE)) },
+                onRight = { vm.updateStyle(fontSize = (state.danmuFontSize + FONT_STEP).coerceIn(FONT_RANGE)) },
             )
             // 透明度按 5% 一档：最低 20%（再低基本看不清）、最高 100%。点击即重算，没有"松手"这一步。
             // 老版本滑杆存的是任意值（比如 0.63），先吸附到最近的 5% 网格上，否则 ±5 永远落在非整数档。
@@ -740,14 +773,19 @@ private fun DanmuPanel(
             AdjustRow(
                 title = "透明度",
                 value = "$opacityPct%",
-                onMinus = { vm.updateStyle(opacity = (opacityPct - OPACITY_STEP_PCT).coerceIn(OPACITY_MIN_PCT, 100) / 100f) },
-                onPlus = { vm.updateStyle(opacity = (opacityPct + OPACITY_STEP_PCT).coerceIn(OPACITY_MIN_PCT, 100) / 100f) },
+                onLeft = { vm.updateStyle(opacity = (opacityPct - OPACITY_STEP_PCT).coerceIn(OPACITY_MIN_PCT, 100) / 100f) },
+                onRight = { vm.updateStyle(opacity = (opacityPct + OPACITY_STEP_PCT).coerceIn(OPACITY_MIN_PCT, 100) / 100f) },
             )
+            // 弹幕校准：`danmuShift` 越大弹幕越**早**出现（规划里 `timeSec - shift`，见 DanmakuPlanner）。
+            // 摆位和字幕「偏移」统一成 左「延后」/ 右「提前」（2026-12-02 用户要求按字面对齐，不管底层符号）。
             AdjustRow(
                 title = "校准",
-                value = "%+.1fs".format(state.danmuShift),
-                onMinus = { vm.adjustShift(-SHIFT_STEP) },
-                onPlus = { vm.adjustShift(SHIFT_STEP) },
+                value = shiftText(state.danmuShift, positiveMeansEarlier = true),
+                valueWidth = 68.dp,
+                onLeft = { vm.adjustShift(-SHIFT_STEP) },
+                onRight = { vm.adjustShift(SHIFT_STEP) },
+                leftLabel = "延后",
+                rightLabel = "提前",
                 trailing = { PanelAction("归零") { vm.resetShift() } },
             )
 
@@ -948,34 +986,62 @@ private fun SubtitleAdjustSection(
             title = "字号",
             value = "${(state.subScale * 100).roundToInt()}%",
             enabled = hasSub,
-            onMinus = { vm.adjustSubScale(-SUB_SCALE_STEP) },
-            onPlus = { vm.adjustSubScale(SUB_SCALE_STEP) },
+            onLeft = { vm.adjustSubScale(-SUB_SCALE_STEP) },
+            onRight = { vm.adjustSubScale(SUB_SCALE_STEP) },
         )
         AdjustRow(
             title = "位置",
             value = state.subPos.roundToInt().toString(),
             enabled = hasSub && !isAss,
-            onMinus = { vm.adjustSubPos(-SUB_POS_STEP) },
-            onPlus = { vm.adjustSubPos(SUB_POS_STEP) },
+            onLeft = { vm.adjustSubPos(-SUB_POS_STEP) },
+            onRight = { vm.adjustSubPos(SUB_POS_STEP) },
         )
+        // 字幕偏移走 mpv `sub-delay`：**正值 = 字幕延后**（mpv 手册 "Delays subtitles by <sec>"）。
+        // 摆位和弹幕校准统一成 左「延后」/ 右「提前」，用户按字面理解就行，不用管底层符号——
+        // 这里两个方向的正负号与弹幕那条正好相反（2026-12-02 用户明确要求只对齐语义位置）。
         AdjustRow(
             title = "偏移",
-            value = "%+.1fs".format(state.subDelay),
+            value = shiftText(state.subDelay, positiveMeansEarlier = false),
+            valueWidth = 68.dp,
             enabled = hasSub,
-            onMinus = { vm.adjustSubDelay(-SUB_DELAY_STEP) },
-            onPlus = { vm.adjustSubDelay(SUB_DELAY_STEP) },
+            onLeft = { vm.adjustSubDelay(SUB_DELAY_STEP) },
+            onRight = { vm.adjustSubDelay(-SUB_DELAY_STEP) },
+            leftLabel = "延后",
+            rightLabel = "提前",
             trailing = { PanelAction("归零") { vm.resetSubDelay() } },
         )
     }
 }
 
-/** 一行「标题 － 数值 ＋ [附加按钮]」 */
+/**
+ * 时间轴偏移的读数（2026-12-02）：显示 `提前0.5s` / `延后0.5s`，不再用正负号。
+ *
+ * [positiveMeansEarlier] 是因为两边底层符号相反：弹幕 `shift` 越大越**提前**
+ * （规划里 `timeSec - shift`），字幕 `sub-delay` 越大越**延后**（mpv 语义）。
+ * 直接写"提前/延后"就不用让人猜"这个 + 是哪个方向"。不足半档（<0.05s）按 0 显示。
+ */
+private fun shiftText(sec: Float, positiveMeansEarlier: Boolean): String {
+    if (abs(sec) < 0.05f) return "0.0s"
+    val earlier = if (positiveMeansEarlier) sec > 0 else sec < 0
+    return (if (earlier) "提前" else "延后") + "%.1fs".format(abs(sec))
+}
+
+/**
+ * 一行「标题 [左按钮] 数值 [右按钮] [附加按钮]」。
+ *
+ * 按钮文案可换：字号/透明度/位置是纯增减，用 `－/＋`；时间轴校准用**「提前 / 延后」**
+ * （2026-12-02），因为弹幕和字幕的正负号方向相反（见两处调用点的注释），
+ * 直接用符号会让人猜"这个 + 到底是提前还是延后"。
+ */
 @Composable
 private fun AdjustRow(
     title: String,
     value: String,
-    onMinus: () -> Unit,
-    onPlus: () -> Unit,
+    onLeft: () -> Unit,
+    onRight: () -> Unit,
+    leftLabel: String = "－",
+    rightLabel: String = "＋",
+    valueWidth: Dp = 56.dp,
     enabled: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -992,7 +1058,7 @@ private fun AdjustRow(
             modifier = Modifier.width(52.dp),
         )
         if (enabled) {
-            PanelAction("－", onMinus)
+            PanelAction(leftLabel, onLeft)
         } else {
             GreyDash()
         }
@@ -1001,10 +1067,11 @@ private fun AdjustRow(
             style = MaterialTheme.typography.labelLarge,
             color = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
             textAlign = TextAlign.Center,
-            modifier = Modifier.width(56.dp),
+            maxLines = 1,
+            modifier = Modifier.width(valueWidth),
         )
         if (enabled) {
-            PanelAction("＋", onPlus)
+            PanelAction(rightLabel, onRight)
         } else {
             GreyDash()
         }
@@ -1347,6 +1414,12 @@ private const val RESUME_HINT_MS = 3_000L
 
 /** 播放信息浮窗的刷新间隔（2026-11-14 用户定的 5s）：丢帧/缓存时长/解码方式都会变 */
 private const val INFO_REFRESH_MS = 5_000L
+
+/**
+ * 切换解码档位后等多久再重读浮窗（2026-12-02）。`video-reload` 是异步的，
+ * 立刻读 `hwdec-current` 还是旧值；700ms 够解码器重建完，又不至于让用户干等。
+ */
+private const val HWDEC_SETTLE_MS = 700L
 
 /** 选集浮窗宽度（横屏下约占 1/3） */
 private val PANEL_WIDTH = 300.dp

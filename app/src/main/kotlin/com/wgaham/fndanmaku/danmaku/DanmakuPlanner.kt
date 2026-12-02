@@ -64,7 +64,9 @@ object DanmakuPlanner {
         val entries = ArrayList<DanmakuEntry>(items.size)
         var dropped = 0
 
-        // 按时间排序；shift > 0 表示弹幕整体延后，出现时间 = 原时间 - shift
+        // 按时间排序。⚠️ 符号方向：出现时间 = 原时间 - shift，所以 **shift 越大弹幕越早出现**
+        // （2026-12-02 更正：原注释写的"shift>0 表示整体延后"与公式相反）。
+        // UI 上已经不再暴露正负号，弹幕面板是「提前 / 延后」两个按钮，见 PlayerScreen 的 AdjustRow 调用点。
         val sorted = items
             .asSequence()
             .filter { (it.mode != 5 || showTop) && (it.mode != 4 || showBottom) }
