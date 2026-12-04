@@ -1,3 +1,46 @@
+# 变更说明 · 1.8.2
+
+> 修复版（2026-12-04）。改动来自 `b70562b`（解码档位切换 + 校准按钮 + 位深）
+> 与 `d2eac3a`（详情页续播对齐首页）。
+> 版本：`versionCode 24` / `versionName 1.8.2`（`python tools/bump_version.py patch`）。
+
+## 一、新增
+
+### 播放信息浮窗：临时切换解码档位
+- 「播放 → 解码方式」行尾新增「切换解码」，点整行按**当前实际档位**降一级：
+  `硬解码+`（mediacodec）→ `硬解码`（mediacodec-copy）→ `软解码`（cpu）→ 回 `硬解码+`。
+- 三档都保留自动降级：`mediacodec,mediacodec-copy,auto-safe` / `mediacodec-copy,auto-safe` / `no`。
+  第二档只摘掉 direct、仍留 `auto-safe`，手动降级只收窄范围，不关掉 mpv 的自救能力。
+- 切换走 `video-reload`，不动播放位置、demux 缓存和暂停态；**不持久化**，退出播放页回默认链路。
+- 用途只有一个：解码器不报错但画面错（绿屏 / 花屏 / 色块），自动降级链管不到这种。
+
+## 二、修正
+
+### 详情页「继续观看」对齐首页口径
+- 续播目标改为取 `play/list` 里属于本剧的**第一条**（服务端最近播放顺序 + 本地刚播那条顶到第一），
+  不再用"本季集号最大的有进度集"。
+- 修掉：播完一集（95% 自动标记会清空 `ts`）后按钮退回更早那集的老毛病。
+- 默认季改为优先「继续观看」那条所在的季：多季剧从媒体库进入也会停在正在追的那季。
+
+### 解码方式命名与位深
+- 三档显示统一为 `硬解码+` / `硬解码` / `软解码`（原为 HW+ / HW copy / 软解）。
+- 删除 HW+ 下从 `video-codec` profile 名反推位深的兜底，只按真实 `pixelformat` 判定，
+  拿不到就整行不显示（profile 只描述编码档次，与实际输出位深经常对不上）。
+
+## 三、界面调整
+
+- 弹幕「校准」与字幕「偏移」的 ± 改为「延后 / 提前」，读数改为 `提前0.5s / 延后0.5s / 0.0s`。
+  两处底层符号本来相反（弹幕 shift 越大越提前、字幕 sub-delay 正值才是延后），改成文字后不用再猜方向。
+- `AdjustRow` 参数 `onMinus/onPlus` 改为 `onLeft/onRight`，新增 `leftLabel/rightLabel`、`valueWidth`。
+
+## 四、注释更正
+
+- `DanmakuPlanner` / `PlayerViewModel.danmuShift` / `docs/danmu-api.md`：原写"shift>0 表示弹幕整体延后"
+  与公式 `timeSec - shift` 相反，已改正。
+- `docs/danmu-api.md`：校准值持久化粒度由"番剧+季"更正为单集 `itemGuid`（与 `shifts.json` 一致）。
+
+---
+
 # 变更说明 · 1.8.1
 
 > 修复版（2026-12-01），不改变既有功能语义，只补数据准确性与视觉一致性。
