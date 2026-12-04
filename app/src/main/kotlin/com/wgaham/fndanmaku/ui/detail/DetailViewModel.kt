@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.wgaham.fndanmaku.data.fnos.FnosRepo
 import com.wgaham.fndanmaku.data.fnos.PlayListItem
 import com.wgaham.fndanmaku.data.fnos.Season
+import com.wgaham.fndanmaku.di.AppContainer
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +45,14 @@ data class DetailUiState(
     val episodeApplying: Set<String> = emptySet(),
     /** 一次性的失败提示（UI Toast 后调 [clearWatchedError] 清掉） */
     val watchedError: String? = null,
+    /**
+     * 首页「继续观看」里属于本剧的最近一条（2026-12-04），续播按钮以它为准。
+     *
+     * 和 `HomeViewModel.promoteLastPlayed()` 同一套口径：顺序用服务端 `play/list`（按最近播放排），
+     * 再用 `AppContainer.lastPlayedGuid/Ts` 把刚播的那条顶到第一位——服务端 record 是异步落库的，
+     * 从播放页退回来时常常还查不到，只看服务端会跳回更早的集。
+     */
+    val lastPlayed: PlayListItem? = null,
 ) {
     /**
      * 当前季是否**全部已看**（2026-11-29）。
@@ -87,6 +97,7 @@ class DetailViewModel(
                 detail = repo.itemDetail(itemGuid)
             }
             val seasons = runCatching { repo.seasons(itemGuid) }.getOrDefault(emptyList())
+            val lastPlayed = lastPlayedOf(seasons, itemGuid)
             val backdrop = detail.backdrops
             if (seasons.isEmpty()) {
                 // 电影/单集：本身就是可播放项
@@ -99,16 +110,21 @@ class DetailViewModel(
                             poster = detail.posters,
                             overview = detail.overview,
                             score = detail.vote(),
+                            lastPlayed = lastPlayed,
                         )
                     }
                     .onFailure { e -> _state.value = DetailUiState(loading = false, error = e.message ?: "加载失败") }
             } else {
-                // 默认季：优先刚才那一集所在的季（从「继续观看」进来时用户正在看这季），
-                // 其次是第 1 季，再次是集数最多的那季。
+                // 默认季，优先级（2026-12-04 调整）：
+                //   ① 首页「继续观看」那条所在的季——用户在追哪季就停哪季，和首页一致；
+                //   ② 从「继续观看」进来时导航参数带过来的季（seasonHint）；
+                //   ③ 第 1 季；
+                //   ④ 集数最多的季。
                 // 不能直接取 first——「冰果」的季列表第一项是「特别篇」（只有 1 个 OAD），
                 // 进来就显示 1 集、播放按钮还写着"播放 第 1 集"，和正片完全对不上（2026-11-03 发现）。
-                val defaultIndex = seasons.indexOfFirst { seasonHint.isNotBlank() && it.guid == seasonHint }
+                val defaultIndex = seasons.indexOfFirst { it.guid == lastPlayed?.parent_guid }
                     .takeIf { it >= 0 }
+                    ?: seasons.indexOfFirst { seasonHint.isNotBlank() && it.guid == seasonHint }.takeIf { it >= 0 }
                     ?: seasons.indexOfFirst { it.season_number == 1 }.takeIf { it >= 0 }
                     ?: seasons.indices.maxByOrNull { seasons[it].episode_number } ?: 0
                 _state.value = DetailUiState(
@@ -120,9 +136,40 @@ class DetailViewModel(
                     poster = detail.posters,
                     overview = detail.overview,
                     score = detail.vote(),
+                    lastPlayed = lastPlayed,
                 )
                 loadEpisodes(seasons[defaultIndex].guid)
             }
+        }
+    }
+
+    /**
+     * 首页「继续观看」里属于本剧的最近一条（2026-12-04）。
+     *
+     * 口径与 `HomeViewModel.promoteLastPlayed()` 完全一致：顺序信服务端 `play/list`
+     * （它按最近播放排），但用 `AppContainer.lastPlayedGuid/Ts` 把刚播的那条顶到第一位、
+     * 进度换成播放器里的真实位置——`play/record` 是异步落库的，从播放页退回来时常常还没写进去，
+     * 只看服务端会跳回更早的集（用户实测过这个现象）。
+     *
+     * 归属判定：有季列表时看 `parent_guid` 命中哪一季；电影（无季）看 guid 是否就是条目自己。
+     */
+    private suspend fun lastPlayedOf(seasons: List<Season>, itemGuid: String): PlayListItem? {
+        val list = runCatching { repo.continueWatching() }.getOrDefault(emptyList())
+        if (list.isEmpty()) return null
+        val localGuid = AppContainer.lastPlayedGuid
+        val ordered = if (localGuid.isBlank()) {
+            list
+        } else {
+            val i = list.indexOfFirst { it.guid == localGuid }
+            if (i > 0) listOf(list[i]) + list.filterIndexed { k, _ -> k != i } else list
+        }
+        val hit = ordered.firstOrNull { item ->
+            if (seasons.isEmpty()) item.guid == itemGuid else seasons.any { s -> s.guid == item.parent_guid }
+        } ?: return null
+        return if (hit.guid == localGuid && AppContainer.lastPlayedTs > 0) {
+            hit.copy(ts = AppContainer.lastPlayedTs)
+        } else {
+            hit
         }
     }
 
@@ -157,6 +204,9 @@ class DetailViewModel(
             } else {
                 s.seasons.getOrNull(index)?.guid ?: return@launch
             }
+            // 「继续观看」那条也要一起刷：播放页可能刚换了集，服务端 play/list 的顺序变了，
+            // 只刷 episodes 会让续播按钮还指着上一集（2026-12-04）
+            val lp = async { lastPlayedOf(s.seasons, guid) }
             runCatching { repo.episodes(target) }
                 .onSuccess { eps ->
                     // 期间用户可能切了季：季变了就丢掉这次结果，别把 A 季的集塞给 B 季
@@ -164,7 +214,7 @@ class DetailViewModel(
                     if (cur.seasons.isNotEmpty() &&
                         (cur.seasonIndex != index || cur.seasons.getOrNull(cur.seasonIndex)?.guid != target)
                     ) return@onSuccess
-                    _state.update { it.copy(episodes = eps) }
+                    _state.update { it.copy(episodes = eps, lastPlayed = lp.await()) }
                 }
             // 失败就保持原样：后台静默刷新不该弹错误、也不该把已有列表清空
         }

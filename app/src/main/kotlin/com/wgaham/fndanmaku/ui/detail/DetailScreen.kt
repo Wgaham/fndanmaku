@@ -126,11 +126,19 @@ fun DetailScreen(key: DetailKey, onBack: () -> Unit) {
         }
     }
 
-    // 续播目标：有进度的那一集里集号最大的；都没进度就第一集；没有集（电影）就是条目自己。
-    // 播放按钮跟着它走。
-    val resumeEp = remember(state.episodes) {
-        state.episodes.filter { it.ts > 0.0 }.maxByOrNull { it.episode_number }
-            ?: state.episodes.firstOrNull()
+    // 续播目标（2026-12-04）：优先用首页「继续观看」里属于本剧的那条，和首页列表口径一致
+    // （服务端 play/list 顺序 + 本地刚播修正，见 DetailViewModel.lastPlayedOf）。
+    // 只有它不属于当前选中季时（用户手动切了季）才回退到"本季有进度的集 → 第一集"。
+    val resumeEp = remember(state.episodes, state.lastPlayed, state.seasonIndex, state.seasons) {
+        val lp = state.lastPlayed
+        val curSeason = state.seasons.getOrNull(state.seasonIndex)
+        if (lp != null && (curSeason == null || lp.parent_guid == curSeason.guid)) {
+            // 集列表里的同一条进度更新（两次请求有先后），能找到就用它
+            state.episodes.firstOrNull { it.guid == lp.guid } ?: lp
+        } else {
+            state.episodes.filter { it.ts > 0.0 }.maxByOrNull { it.episode_number }
+                ?: state.episodes.firstOrNull()
+        }
     }
     // 大图优先级：条目详情接口的 backdrops（`GET /item/{guid}`，3840×2160 宽幅主视觉）
     //   → 导航参数里带的 backdrop（列表接口不会给，留着以防以后会）
