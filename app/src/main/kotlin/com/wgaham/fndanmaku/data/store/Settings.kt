@@ -3,6 +3,7 @@ package com.wgaham.fndanmaku.data.store
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -62,6 +63,16 @@ data class PlayPrefs(
     val defaultSpeed: Float = 1f,
     /** C6 自动连播：关掉后播完停在最后一帧，不倒计时 */
     val autoNext: Boolean = true,
+    /**
+     * Anime4K 全局开关（2026-12-07）。开 = 播放器走 `gpu-next + vulkan + mediacodec-copy`，
+     * 并加载 [anime4kPreset] 对应的着色器链。
+     *
+     * 只在 `MPVLib.init` 前读一次（`vo`/`gpu-api`/`hwdec` 都是 init 前选项），
+     * 所以这个开关在设置页里改，不适合在播放中切换；播放中的切换只改预设。
+     */
+    val anime4k: Boolean = false,
+    /** 上次选的预设（`Anime4kPreset.name`），关闭时也留着，下次打开沿用。默认 B（2026-12-08 用户改定） */
+    val anime4kPreset: String = "B",
 )
 
 /**
@@ -102,6 +113,9 @@ class Settings(context: Context) {
     private val ddpAccountKey = stringPreferencesKey("ddp_account")
     private val subPrefsKey = stringPreferencesKey("sub_prefs")
     private val playPrefsKey = stringPreferencesKey("play_prefs")
+
+    /** 一次性迁移标记：Anime4K 默认预设由 A 改成 B（2026-12-08） */
+    private val anime4kDefaultBKey = booleanPreferencesKey("anime4k_default_b")
 
     val servers: Flow<List<ServerCfg>> = store.data.map { prefs ->
         prefs[serversKey]?.let {
@@ -184,8 +198,32 @@ class Settings(context: Context) {
         return runCatching { json.decodeFromString<PlayPrefs>(raw) }.getOrDefault(PlayPrefs())
     }
 
+    /**
+     * 播放偏好的**订阅**版（2026-12-07）。`App` 启动时收一份快照给播放器用——
+     * Anime4K 的 `vo`/`gpu-api`/`hwdec` 都是 init 前选项，播放页没机会去 `await` 一次读盘。
+     */
+    val playPrefsFlow: Flow<PlayPrefs> = store.data.map { prefs ->
+        prefs[playPrefsKey]?.let {
+            runCatching { json.decodeFromString<PlayPrefs>(it) }.getOrNull()
+        } ?: PlayPrefs()
+    }
+
     suspend fun setPlayPrefs(prefs: PlayPrefs) {
         store.edit { it[playPrefsKey] = json.encodeToString(prefs) }
+    }
+
+    /**
+     * 一次性迁移：把存着的 `anime4kPreset = "A"` 改成 `"B"`（2026-12-08 用户改定默认 B）。
+     *
+     * 为什么需要：默认值只对"没存过"的安装生效，而这台机器上已经因为开开关写过一次 A。
+     * 只迁 A（B/C/ArtCNN/OFF 都是用户明确选的，不动）。跑一次就置标记，之后再不干预。
+     */
+    suspend fun migrateAnime4kDefaultPreset() {
+        if (store.data.first()[anime4kDefaultBKey] == true) return
+        val raw = store.data.first()[playPrefsKey]
+        val p = raw?.let { runCatching { json.decodeFromString<PlayPrefs>(it) }.getOrNull() }
+        if (p != null && p.anime4kPreset == "A") setPlayPrefs(p.copy(anime4kPreset = "B"))
+        store.edit { it[anime4kDefaultBKey] = true }
     }
 
     suspend fun clearToken(id: String) {

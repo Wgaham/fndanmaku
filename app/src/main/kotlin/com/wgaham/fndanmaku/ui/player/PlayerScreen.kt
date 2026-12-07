@@ -73,6 +73,7 @@ import com.wgaham.fndanmaku.data.fnos.PlayListItem
 import com.wgaham.fndanmaku.ui.component.LoadingSpinner
 import com.wgaham.fndanmaku.ui.component.PosterImage
 import com.wgaham.fndanmaku.ui.component.SeekBar
+import com.wgaham.fndanmaku.player.Anime4kPreset
 import com.wgaham.fndanmaku.player.MpvController
 import com.wgaham.fndanmaku.player.MpvTrack
 import com.wgaham.fndanmaku.player.MpvView
@@ -102,6 +103,7 @@ fun PlayerScreen(
     // 早先这里存的是打开那一刻的 List 快照，改成"切轨不关面板"后选中态就再也不会刷新（2026-11-11）
     var showTracks by remember { mutableStateOf<String?>(null) }
     var showInfo by remember { mutableStateOf(false) }
+    var showAnime4k by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf<Float?>(null) }
 
     // 唤出控件 N 秒后自动隐藏（播放中、暂停中都一样，2026-11-03 用户要求统一）。
@@ -219,6 +221,22 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    // Anime4K 入口（2026-12-07）：放在「ⓘ」左侧，和它在同一行。
+                    // 只在设置里开了全局开关时才出现——那条链路要求 Vulkan + copy 解码，
+                    // 开关没开时露出来等于给一个点了没反应的按钮。
+                    if (state.anime4kEnabled) {
+                        Text(
+                            "Anime4K",
+                            // 和其他顶栏/底栏文字按钮保持同一档白（2026-12-08 用户要求），
+                            // 当前是否生效靠面板里的勾表示，不靠按钮变色
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showAnime4k = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                     // 播放信息入口：和标题、退出键同一行（2026-11-03 需求）
                     Text(
                         "ⓘ",
@@ -332,7 +350,17 @@ fun PlayerScreen(
 
         // 播放信息浮窗（2026-11-03）：内容实时从 mpv 属性读，见 MpvController.stats()
         if (showInfo) {
-            InfoPanel(vm = vm, hwdecMode = state.hwdecMode, onDismiss = { showInfo = false })
+            InfoPanel(
+                vm = vm,
+                hwdecMode = state.hwdecMode,
+                hwdecSwitchable = !state.anime4kEnabled,
+                onDismiss = { showInfo = false },
+            )
+        }
+
+        // Anime4K 预设浮窗（2026-12-07）：切换即时生效，只改着色器链
+        if (showAnime4k) {
+            Anime4kPanel(state = state, vm = vm, onDismiss = { showAnime4k = false })
         }
 
         // 弹幕面板（D6/D7/设置）：同样是同一 window 内的右侧浮层
@@ -643,7 +671,12 @@ private fun EpisodeRow(
  * 拿不到的属性在 `stats()` 里就被过滤掉了，所以这里不需要判空。
  */
 @Composable
-private fun InfoPanel(vm: PlayerViewModel, hwdecMode: HwdecMode, onDismiss: () -> Unit) {
+private fun InfoPanel(
+    vm: PlayerViewModel,
+    hwdecMode: HwdecMode,
+    hwdecSwitchable: Boolean,
+    onDismiss: () -> Unit,
+) {
     var stats by remember { mutableStateOf(vm.stats()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -680,7 +713,9 @@ private fun InfoPanel(vm: PlayerViewModel, hwdecMode: HwdecMode, onDismiss: () -
                 ) { _, row ->
                     // 「解码方式」这一行可点：按当前实际档位降一级（硬解码+ → 硬解码 → 软解码 → 回硬解码+）
                     // 其余行 action 为 null，不加点击也不加胶囊，保持原来的纯展示。
-                    val action = row.action
+                    // Anime4K 开着时（`hwdecSwitchable = false`）不提供切换：那条链路后端是 Vulkan，
+                    // 切回 direct 会直接失败，留着入口只会让人把画面搞黑。
+                    val action = row.action?.takeIf { hwdecSwitchable }
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -888,6 +923,86 @@ private fun SideRow(text: String, selected: Boolean, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (selected) {
+            Text("✓", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+/**
+ * Anime4K 预设浮窗（2026-12-07）。
+ *
+ * 为什么用单选面板而不是"点一下循环"：5 个状态循环点最多要按 4 次，而且看不到有哪些选项、
+ * 也看不出当前是哪个。面板一次摊开，每行带一句适用场景。
+ *
+ * 切换只写 `glsl-shaders`（mpv 运行时属性），**不重建 demuxer**，所以即时生效、不断流。
+ * 4K 及以上整片过滤镜：Anime4K 的前提是"低分辨率片源放大"，2160p 上纯浪费算力还可能掉帧。
+ */
+@Composable
+private fun Anime4kPanel(state: PlayerUiState, vm: PlayerViewModel, onDismiss: () -> Unit) {
+    // 不可用原因由 ViewModel 按 `play/info` 的 video_stream 判定（4K / Hi10P），
+    // 这里不再去读 mpv 属性——合成期调 JNI 在主线程上，卡一下就是全界面冻结
+    val skip = state.anime4kSkipReason
+    SidePanel(title = "Anime4K 预设", onDismiss = onDismiss) {
+        Anime4kPreset.entries.forEach { preset ->
+            Anime4kRow(
+                preset = preset,
+                selected = state.anime4kPreset == preset,
+                enabled = skip == null,
+                onClick = { vm.setAnime4kPreset(preset) },
+            )
+        }
+        if (skip != null) {
+            Text(
+                skip,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.55f),
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        // 说清"解码方式改不了"：开了这个开关就走 copy + Vulkan，信息浮窗里的「切换解码」
+        // 也被隐藏了，不提一句用户会以为那是 bug
+        Text(
+            "为保证放大效果，解码方式已固定，不能切换",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.45f),
+            modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+        )
+    }
+}
+
+/** 预设一行：主名 + 一句说明，选中打勾 */
+@Composable
+private fun Anime4kRow(
+    preset: Anime4kPreset,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                preset.label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = when {
+                    !enabled -> Color.White.copy(alpha = 0.35f)
+                    selected -> MaterialTheme.colorScheme.primary
+                    else -> Color.White
+                },
+            )
+            Text(
+                preset.desc,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = if (enabled) 0.5f else 0.28f),
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
         if (selected) {
             Text("✓", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary)
         }

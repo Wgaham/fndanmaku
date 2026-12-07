@@ -44,6 +44,7 @@ import com.wgaham.fndanmaku.data.store.PlayPrefs
 import com.wgaham.fndanmaku.data.store.Settings
 import com.wgaham.fndanmaku.R
 import com.wgaham.fndanmaku.di.AppContainer
+import com.wgaham.fndanmaku.player.Anime4kSupport
 import com.wgaham.fndanmaku.ui.player.PlayerViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +68,11 @@ fun SettingsScreen(onBack: () -> Unit) {
     var showDanmuConfig by remember { mutableStateOf(false) }
     var autoNext by remember { mutableStateOf(true) }
     var defaultSpeed by remember { mutableStateOf(1f) }
+    var anime4k by remember { mutableStateOf(false) }
+    var anime4kPreset by remember { mutableStateOf("B") }
+    var showAnime4kConfirm by remember { mutableStateOf(false) }
+    // 设备能力（Vulkan 1.1）在整页生命周期里不会变，量一次就够
+    val anime4kSupported = remember { Anime4kSupport.isSupported(context) }
     var danmuPrefs by remember { mutableStateOf(DanmuPrefs()) }
     var cacheText by remember { mutableStateOf("计算中…") }
     var clearing by remember { mutableStateOf(false) }
@@ -80,6 +86,8 @@ fun SettingsScreen(onBack: () -> Unit) {
         val p = runCatching { settings.playPrefs() }.getOrDefault(PlayPrefs())
         autoNext = p.autoNext
         defaultSpeed = p.defaultSpeed
+        anime4k = p.anime4k
+        anime4kPreset = p.anime4kPreset
         danmuPrefs = runCatching { settings.danmuPrefsOnce() }.getOrDefault(DanmuPrefs())
         cacheText = withContext(Dispatchers.IO) { CacheCleaner.formatSize(cleaner.sizeBytes()) }
         mappingText = withContext(Dispatchers.IO) {
@@ -157,6 +165,34 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
+    if (showAnime4kConfirm) {
+        AlertDialog(
+            onDismissRequest = { showAnime4kConfirm = false },
+            title = { Text("开启 Anime4K 放大？") },
+            text = {
+                Text(
+                    "• 开启后耗电和发热会明显上升，配置较低的设备可能出现卡顿。\n" +
+                        "• 只对 1080p 及以下的视频有效，更高清的视频不会加载滤镜。\n" +
+                        "• 开启后无法使用硬解码+，播放 4K 高帧率视频时如果不流畅，请关闭这个选项。\n" +
+                        "• 播放时可以随时在播放器里切换效果，或者关掉。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showAnime4kConfirm = false
+                    anime4k = true
+                    // 预设停在「关闭」时开关打开等于没效果：顺手落到默认 B
+                    if (anime4kPreset == "OFF") anime4kPreset = "B"
+                    save(settings, scope, defaultSpeed, autoNext, true, anime4kPreset)
+                }) { Text("开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAnime4kConfirm = false }) { Text("暂不开启") }
+            },
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -199,13 +235,13 @@ fun SettingsScreen(onBack: () -> Unit) {
                             val i = PlayerViewModel.SPEEDS.indexOfFirst { it >= defaultSpeed - 0.01f }
                             val next = PlayerViewModel.SPEEDS[(i - 1).coerceAtLeast(0)]
                             defaultSpeed = next
-                            save(settings, scope, next, autoNext)
+                            save(settings, scope, next, autoNext, anime4k, anime4kPreset)
                         },
                         onNext = {
                             val i = PlayerViewModel.SPEEDS.indexOfFirst { it >= defaultSpeed - 0.01f }
                             val next = PlayerViewModel.SPEEDS[(i + 1).coerceAtMost(PlayerViewModel.SPEEDS.lastIndex)]
                             defaultSpeed = next
-                            save(settings, scope, next, autoNext)
+                            save(settings, scope, next, autoNext, anime4k, anime4kPreset)
                         },
                     )
                 }
@@ -219,7 +255,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         checked = autoNext,
                         onCheckedChange = { v ->
                             autoNext = v
-                            save(settings, scope, defaultSpeed, v)
+                            save(settings, scope, defaultSpeed, v, anime4k, anime4kPreset)
                         },
                     )
                 }
@@ -238,6 +274,44 @@ fun SettingsScreen(onBack: () -> Unit) {
                             val p = danmuPrefs.copy(enabled = v)
                             danmuPrefs = p
                             scope.launch { settings.setDanmuPrefs(p) }
+                        },
+                    )
+                }
+                // Anime4K 放大（2026-12-07，实验性）：开 = 播放器换到 Vulkan + copy 解码并加载着色器链。
+                // 开启要二次确认（会改变解码方式、功耗上去），关闭直接生效。
+                // 设备没有 Vulkan 1.1 时置灰——那条链路起不来就是黑屏，挡在门外比事后报错好。
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Anime4K 放大",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (anime4kSupported) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                            },
+                        )
+                        Text(
+                            if (anime4kSupported) "实验性功能，仅对 1080p 及以下的视频生效"
+                            else "这台设备暂不支持该功能",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    Switch(
+                        checked = anime4k,
+                        enabled = anime4kSupported,
+                        onCheckedChange = { v ->
+                            if (v) {
+                                showAnime4kConfirm = true
+                            } else {
+                                anime4k = false
+                                save(settings, scope, defaultSpeed, autoNext, false, anime4kPreset)
+                            }
                         },
                     )
                 }
@@ -271,14 +345,32 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
-/** 存播放偏好：两个字段整块写（Settings 里是一段 JSON） */
+/**
+ * 存播放偏好：整块写（Settings 里是一段 JSON）。
+ *
+ * ⚠️ 必须把所有字段都带上：`PlayPrefs` 是 data class，漏一个就等于把它重置成默认值
+ * ——Anime4K 的两个字段刚加进来时就踩过这个坑（调倍速会把开关悄悄关掉）。
+ */
 private fun save(
     settings: Settings,
     scope: CoroutineScope,
     speed: Float,
     autoNext: Boolean,
+    anime4k: Boolean,
+    anime4kPreset: String,
 ) {
-    scope.launch { runCatching { settings.setPlayPrefs(PlayPrefs(speed, autoNext)) } }
+    scope.launch {
+        runCatching {
+            settings.setPlayPrefs(
+                PlayPrefs(
+                    defaultSpeed = speed,
+                    autoNext = autoNext,
+                    anime4k = anime4k,
+                    anime4kPreset = anime4kPreset,
+                ),
+            )
+        }
+    }
 }
 
 private fun trimSpeed(s: Float): String =

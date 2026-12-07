@@ -1,6 +1,7 @@
 package com.wgaham.fndanmaku.ui.player
 
 import android.content.Context
+import android.os.SystemClock
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.lifecycle.ViewModel
@@ -12,6 +13,7 @@ import com.wgaham.fndanmaku.data.danmu.AnimeItem
 import com.wgaham.fndanmaku.data.danmu.BangumiEpisode
 import com.wgaham.fndanmaku.data.danmu.DanmuMapping
 import com.wgaham.fndanmaku.data.danmu.DanmuRepo
+import com.wgaham.fndanmaku.data.danmu.Diag
 import com.wgaham.fndanmaku.data.danmu.DanmakuItem
 import com.wgaham.fndanmaku.data.store.DanmuPrefs
 import com.wgaham.fndanmaku.data.store.PlayPrefs
@@ -21,8 +23,10 @@ import com.wgaham.fndanmaku.data.store.SubPrefs
 import com.wgaham.fndanmaku.data.store.SubtitleStore
 import com.wgaham.fndanmaku.data.fnos.FnosRepo
 import com.wgaham.fndanmaku.data.fnos.PlayInfo
+import com.wgaham.fndanmaku.data.fnos.StreamInfo
 import com.wgaham.fndanmaku.data.fnos.PlayListItem
 import com.wgaham.fndanmaku.data.fnos.SubtitleStream
+import com.wgaham.fndanmaku.player.Anime4kPreset
 import com.wgaham.fndanmaku.player.HWDEC_AUTO
 import com.wgaham.fndanmaku.player.HWDEC_COPY_ONLY
 import com.wgaham.fndanmaku.player.HWDEC_SOFT_ONLY
@@ -123,6 +127,20 @@ data class PlayerUiState(
     val resumeFrom: Float = 0f,
     /** 信息浮窗里的解码档位（临时，不持久化）；[HwdecMode.AUTO] = 走 HWDEC 那条自动降级链 */
     val hwdecMode: HwdecMode = HwdecMode.AUTO,
+    /**
+     * Anime4K 全局开关（设置页 →「Anime4K 放大」）。关着时播放页不显示入口——
+     * 那条链路要 Vulkan + copy 解码，没开关却露出按钮只会让人切了却看不到效果。
+     */
+    val anime4kEnabled: Boolean = false,
+    /** 当前预设，切换即时生效（只改 `glsl-shaders`，不重建播放器） */
+    val anime4kPreset: Anime4kPreset = Anime4kPreset.OFF,
+    /**
+     * 本片源不能加载 Anime4K 的原因（非 null 时面板整体置灰）。
+     *
+     * 目前两条：`4K 及以上不适用`、`10bit（Hi10P）片源不适用`——后者是硬性排除，
+     * 见 `applyAnime4kChain` 的注释（实测会整机冻屏）。
+     */
+    val anime4kSkipReason: String? = null,
 ) {
     val hasNext: Boolean get() = currentIndex in 0 until episodes.size - 1
 }
@@ -192,6 +210,9 @@ class PlayerViewModel(
     /** 本次暂停的开始时刻（`elapsedRealtime`），未暂停时为 0 */
     private var pauseStartedAt = 0L
 
+    /** 10bit 片源：链要等 `hwdec-current` 确认硬解后才挂（见 [applyAnime4kChain]） */
+    private var pendingChainForHwCheck = false
+
     /**
      * 弹幕文字宽度测量（2026-11-17）。
      *
@@ -224,6 +245,120 @@ class PlayerViewModel(
     /** 播放信息浮窗的数据源：全部实时从 mpv 属性读，UI 不碰 MPVLib */
     fun stats(): List<StatSection> = controller.stats(lastFileSize)
 
+    /** 视频高度（像素），4K 判定用；还没起播时是 0 */
+    fun videoHeight(): Int = controller.videoHeight()
+
+    /**
+     * 切换 Anime4K 预设（2026-12-07）。
+     *
+     * 只改 `glsl-shaders`——它是 mpv 的运行时属性，**即时生效、不重建 demuxer**，
+     * 所以切预设不会打断播放、也不会重新缓冲。这是把入口放在播放页的前提。
+     *
+     * 预设同时写回设置（`PlayPrefs.anime4kPreset`），下次进播放页沿用同一个效果。
+     * 落盘 IO 放 IO 线程：`pathsOf` 首次可能真要拷文件。
+     */
+    fun setAnime4kPreset(preset: Anime4kPreset) {
+        if (!_state.value.anime4kEnabled || _state.value.anime4kPreset == preset) return
+        _state.update { it.copy(anime4kPreset = preset) }
+        AppContainer.anime4kPreset = preset
+        // 本片源被判为"不适用"时只记住选择、不挂链：挂上去要么白烧算力（4K），
+        // 要么直接把播放器拖死（Hi10P，见 applyAnime4kChain）
+        if (_state.value.anime4kSkipReason == null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val paths = if (preset == Anime4kPreset.OFF) emptyList()
+                else runCatching { AppContainer.shaderStore.pathsOf(preset) }.getOrDefault(emptyList())
+                controller.setShaders(paths)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val p = settings.playPrefs()
+                settings.setPlayPrefs(p.copy(anime4kPreset = preset.name))
+            }
+        }
+    }
+
+    /**
+     * 按片源信息决定要不要挂 Anime4K 链（2026-12-08）。
+     *
+     * 为什么挪到这里：着色器链早期是在 `MPVLib.init` 里就挂上的，那时还不知道放的是什么片。
+     * 实测 **h264 10bit（Hi10P）会整机冻屏**，而 **10bit HEVC 硬解完全正常**（用户实测），
+     * 所以问题不在"10bit"本身，而在"**软解**出来的 10bit 帧"再进 Vulkan + CNN 链。
+     * 4K 同理（本来就不该挂）。
+     *
+     * 判据分两层：
+     * - 静态（`play/info` 的 `video_stream`）：`height >= 2160` 直接否掉；
+     * - 动态（`hwdec-current`）：10bit 片源**先不挂**，等起播后确认是硬解才挂；
+     *   软解（`no`）则整片跳过。Hi10P 永远是软解，所以这条自动覆盖它，
+     *   不用再按 codec 名特判。
+     *
+     * 8bit 不受影响：一直立即挂链，不做额外等待。
+     */
+    private fun applyAnime4kChain(stream: StreamInfo?) {
+        if (!_state.value.anime4kEnabled) return
+        val vs = stream?.video_stream
+        if (vs != null && vs.height >= 2160) {
+            skipAnime4k("4K 及以上不适用", vs.codec_name, vs.bit_depth, vs.width, vs.height)
+            return
+        }
+        // 10bit：起播后看 hwdec-current 再定（软解会冻屏，见上面注释）
+        if (vs != null && vs.bit_depth >= 10) {
+            pendingChainForHwCheck = true
+            _state.update { it.copy(anime4kSkipReason = null) }
+            controller.setShaders(emptyList())
+            Diag.log("anime4k: 10bit 片源（${vs.codec_name} ${vs.bit_depth}bit），等硬解确认后再挂链")
+            return
+        }
+        loadAnime4kChain(vs?.codec_name, vs?.bit_depth ?: 0, vs?.width ?: 0, vs?.height ?: 0)
+    }
+
+    private fun skipAnime4k(reason: String, codec: String?, depth: Int, w: Int, h: Int) {
+        _state.update { it.copy(anime4kSkipReason = reason) }
+        controller.setShaders(emptyList())
+        Diag.log("anime4k: 跳过 —— $reason codec=$codec depth=${depth}bit ${w}x$h")
+    }
+
+    /** 真正挂链（预设为「关闭」时等于不挂） */
+    private fun loadAnime4kChain(codec: String?, depth: Int, w: Int, h: Int) {
+        _state.update { it.copy(anime4kSkipReason = null) }
+        val preset = _state.value.anime4kPreset
+        if (preset == Anime4kPreset.OFF) {
+            controller.setShaders(emptyList())
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val paths = runCatching { AppContainer.shaderStore.pathsOf(preset) }.getOrDefault(emptyList())
+            controller.setShaders(paths)
+            Diag.log("anime4k: 加载 ${preset.name} codec=$codec depth=${depth}bit ${w}x$h")
+        }
+    }
+
+    /**
+     * 10bit 专用：等 `hwdec-current` 有值再决定挂不挂（2026-12-08）。
+     *
+     * `hwdec-current` 要等解码器真正 init 完才有值，所以用短轮询而不是 `delay(固定)`。
+     * 超时（8 秒）按软解处理——宁可这一部没滤镜，也不赌一次冻屏。
+     */
+    private fun awaitHwdecThenApply(codec: String?, depth: Int, w: Int, h: Int) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val deadline = SystemClock.elapsedRealtime() + 8_000
+            while (isActive && SystemClock.elapsedRealtime() < deadline) {
+                val hw = controller.currentHwdec()
+                if (hw.isNotBlank()) {
+                    if (hw == "no") {
+                        skipAnime4k("软解 10bit 片源不适用", codec, depth, w, h)
+                    } else {
+                        Diag.log("anime4k: 10bit 但硬解生效（$hw），继续挂链")
+                        loadAnime4kChain(codec, depth, w, h)
+                    }
+                    return@launch
+                }
+                delay(100)
+            }
+            skipAnime4k("软解 10bit 片源不适用", codec, depth, w, h)
+        }
+    }
+
     /**
      * 信息浮窗里点「切换解码」：按**当前实际档位**往下降一级，到底后再回到最上面（2026-12-02）。
      *
@@ -254,6 +389,14 @@ class PlayerViewModel(
 
     init {
         controller.startPolling(viewModelScope)
+        // Anime4K 的开关与预设来自启动快照（`vo`/`hwdec` 只在 MPVLib.init 前生效，
+        // 进播放页这一刻就定死了，运行期再读设置也不会改变后端）
+        _state.update {
+            it.copy(
+                anime4kEnabled = AppContainer.anime4kEnabled,
+                anime4kPreset = AppContainer.anime4kPreset,
+            )
+        }
         viewModelScope.launch {
             controller.position.collect { v -> _state.update { it.copy(position = v) } }
         }
@@ -358,7 +501,16 @@ class PlayerViewModel(
                 lastUrl = url
                 lastHeaders = headers
                 lastSubs = stream?.subtitle_streams.orEmpty()
+                // Anime4K 链要比 play 早/晚都行（`glsl-shaders` 是运行时属性），但必须先拿到
+                // `video_stream` 判 Hi10P / 4K，否则这条链会挂在根本不该挂的片源上
+                pendingChainForHwCheck = false
+                applyAnime4kChain(stream)
                 controller.play(url, headers, info.ts)
+                // 10bit 片源：起播后确认 hwdec-current 是硬解才挂链（软解 10bit 会冻屏）
+                if (pendingChainForHwCheck) {
+                    val vs = stream?.video_stream
+                    awaitHwdecThenApply(vs?.codec_name, vs?.bit_depth ?: 0, vs?.width ?: 0, vs?.height ?: 0)
+                }
                 controller.setSpeed(_state.value.speed)
                 applySubtitleStyle()
                 // 续播提示（2026-11-09）：每次起播都按**这一集自己**的断点判断，页内换集/下一集

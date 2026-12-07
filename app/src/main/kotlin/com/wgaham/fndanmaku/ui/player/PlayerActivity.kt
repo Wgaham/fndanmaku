@@ -14,11 +14,13 @@ import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.wgaham.fndanmaku.di.AppContainer
 import com.wgaham.fndanmaku.player.MpvController
 import com.wgaham.fndanmaku.ui.theme.PlayerTheme
+import kotlinx.coroutines.launch
 
 class PlayerActivity : ComponentActivity() {
 
@@ -42,8 +44,25 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = MpvController(applicationContext)
+        controller = MpvController(applicationContext, anime4k = AppContainer.anime4kEnabled)
         controller.ensureInit()
+
+        // Anime4K 后端自检失败（2026-12-07）：开关要求 Vulkan 但没跑起来，此时是黑屏，
+        // 用户不可能猜到原因。把全局开关关掉（下次进播放页就回默认链路）+ 说一句。
+        lifecycleScope.launch {
+            controller.backendFallback.collect { failed ->
+                if (!failed) return@collect
+                runCatching {
+                    val p = AppContainer.settings.playPrefs()
+                    AppContainer.settings.setPlayPrefs(p.copy(anime4k = false))
+                }
+                Toast.makeText(
+                    this@PlayerActivity,
+                    "这台设备暂时用不了 Anime4K，已为你关闭",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge()

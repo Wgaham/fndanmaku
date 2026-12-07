@@ -1,7 +1,10 @@
 package com.wgaham.fndanmaku.player
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.os.SystemClock
 import android.view.Surface
+import com.wgaham.fndanmaku.data.danmu.Diag
 import `is`.xyz.mpv.MPVLib
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,8 +54,19 @@ data class MpvTrack(
  * MPVLib 的唯一封装。全进程只有一个 mpv 实例，所以这里不持状态，只转发。
  *
  * 时钟：不搞事件订阅，200ms 轮询 time-pos 就够（DEVELOPMENT.md §5 也是这个口径）。
+ *
+ * @param anime4k 全局开关快照（设置页 → [com.wgaham.fndanmaku.data.store.PlayPrefs.anime4k]）。
+ *   `vo`/`gpu-api`/`gpu-context`/`hwdec` **都是 init 前选项**，所以只能在构造时定，
+ *   播放中改不了——这也是"开关放设置页、预设放播放页"这个分工的由来。
+ *
+ * ⚠️ 着色器链**不在这里挂**：要等 `play/info` 的 `video_stream` 到位才知道是不是 Hi10P / 4K
+ * （见 `PlayerViewModel.applyAnime4kChain`）。早期版本在 init 里直接挂链，结果遇到 h264 10bit
+ * 片源整机冻屏——那条路径连 4K 保护都来不及生效。
  */
-class MpvController(private val context: Context) {
+class MpvController(
+    private val context: Context,
+    private val anime4k: Boolean = false,
+) {
 
     private companion object {
         /** 时钟轮询间隔：位置/进度条只要这么细，再密也只是白唤醒主循环 */
@@ -60,6 +74,9 @@ class MpvController(private val context: Context) {
 
         /** 每几个轮询周期重读一次 track-list（5 × 200ms = 1 秒） */
         const val TRACKS_EVERY_TICKS = 5
+
+        /** Anime4K 后端自检的等待上限：起播 + vo 建立就该在 1~2 秒内完成 */
+        const val BACKEND_CHECK_TIMEOUT_MS = 10_000L
 
         /** 与 assets/fonts 里 OTF 的 family name 一致 */
         const val BUNDLED_FONT_FAMILY = "Source Han Sans CN"
@@ -76,12 +93,29 @@ class MpvController(private val context: Context) {
         /**
          * 视频输出驱动，ensureInit 的 `vo` 选项与重新挂 Surface 时重建 vo 都要用它。
          *
-         * 2026-11-05 由 `gpu` 改 `gpu-next`（libplacebo）。本 AAR 的 libmpv 里
-         * `pl_opengl_create` 与 `Video output based on libplacebo` 都在，且 AAR 用
-         * `--disable-vulkan` 编的，gpu-next 在 Android 上就是 pl_opengl 包 GLES，
-         * 与 `gpu-context=android` 共用同一套 EGL，零拷贝硬解（aimagereader）照样成立。
+         * 2026-11-05 由 `gpu` 改 `gpu-next`（libplacebo）——零拷贝硬解（aimagereader）
+         * 走 `gpu-context=android` 的 EGL，两条路径共用同一套 GLES。
+         *
+         * 之前这里写着"AAR 用 --disable-vulkan 编的"，**已实测推翻（2026-12-07）**：
+         * `libmpv.so` 里有 `androidvk`（gpu-context 名）、`pl_vulkan_create` ×3、
+         * `vkCreateInstance`、`shaderc` ×16、`glslang` ×8——Vulkan 与运行时 GLSL→SPIR-V
+         * 都编进去了。所以 Anime4K 分支可以走 Vulkan（见 [GPU_CONTEXT_VK]）。
          */
         const val VO = "gpu-next"
+
+        /** GLES 后端：默认路径用，零拷贝硬解只在这里成立 */
+        const val GPU_CONTEXT_GL = "android"
+
+        /**
+         * Vulkan 后端（2026-12-07，仅 Anime4K 分支）。
+         *
+         * 为什么开滤镜必须换到它：`hwdec_aimagereader.c` 的 `init()` 第一行就是
+         * `if (!ra_is_gl(hw->ra_ctx->ra)) return -1;`——零拷贝硬解硬性要求 OpenGL。
+         * Vulkan 下不可能有 `mediacodec`（direct），只能 `mediacodec-copy`。
+         * 反过来这条也更稳：GL 上跑 CNN 着色器有泛绿问题（mpv #18566，
+         * `precision mediump sampler2D` 精度不够），SPIR-V 不存在这一层。
+         */
+        const val GPU_CONTEXT_VK = "androidvk"
 
         /**
          * 硬解链路：先 HW+（mediacodec direct，零拷贝），失败退 HW（copy 回系统内存），
@@ -141,16 +175,46 @@ class MpvController(private val context: Context) {
     private val _tracks = MutableStateFlow<List<MpvTrack>>(emptyList())
     val tracks: StateFlow<List<MpvTrack>> = _tracks.asStateFlow()
 
+    /**
+     * Anime4K 后端自检失败（2026-12-07）：开关要求 Vulkan，实际却没跑起来 → true。
+     *
+     * 为什么需要它：`gpu-context=androidvk` 起不来时 mpv 不会"换个后端继续"，而是
+     * vo 直接失败——用户看到的是黑屏，且自己不可能猜到是设置项的锅。
+     * UI 层收到后把全局开关关掉并提示一句，下次进播放页就回到默认链路。
+     */
+    private val _backendFallback = MutableStateFlow(false)
+    val backendFallback: StateFlow<Boolean> = _backendFallback.asStateFlow()
+
+    /** 自检只做一次（属性要等 vo 真正起来才非空，见 startPolling） */
+    @Volatile
+    private var backendVerified = false
+
+    /** 本次起播的时间戳，自检超时用 */
+    @Volatile
+    private var playStartedAt = 0L
+
     fun ensureInit() {
         if (initialized) return
         MPVLib.create(context)
         // 选项必须在 init 之前设
         MPVLib.setOptionString("config", "no")
         MPVLib.setOptionString("vo", VO)
-        MPVLib.setOptionString("gpu-context", "android")
-        MPVLib.setOptionString("opengl-es", "yes")
-        // 硬解链路见 HWDEC 注释；空值/失败由 mpv 自己降级，最后一定落到软解
-        MPVLib.setOptionString("hwdec", HWDEC)
+        if (anime4k) {
+            // Anime4K 分支：Vulkan 后端 + 强制 copy（2026-12-07）。
+            // 四件事绑在一起：① direct 在 Vulkan 下不可能成立（aimagereader 要求 GL）；
+            // ② ArtCNN 走 LUMA 钩子，零拷贝的 external OES 没有 YUV 平面，压根绑不上；
+            // ③ GL 上跑 CNN 有泛绿风险（mpv #18566）；④ shaderc 在 AAR 里，SPIR-V 能运行时生成。
+            MPVLib.setOptionString("gpu-api", "vulkan")
+            MPVLib.setOptionString("gpu-context", GPU_CONTEXT_VK)
+            // 仍然留 auto-safe：copy 起不来时自己退软解，比黑屏好
+            MPVLib.setOptionString("hwdec", HWDEC_COPY_ONLY)
+        } else {
+            // 默认路径，与历史行为一字不差：GLES + 零拷贝优先
+            MPVLib.setOptionString("gpu-context", GPU_CONTEXT_GL)
+            MPVLib.setOptionString("opengl-es", "yes")
+            // 硬解链路见 HWDEC 注释；空值/失败由 mpv 自己降级，最后一定落到软解
+            MPVLib.setOptionString("hwdec", HWDEC)
+        }
         MPVLib.setOptionString("hwdec-codecs", HWDEC_CODECS)
         // 连续 3 帧解码失败才降级（默认 1 太敏感：网络流偶发一个坏包就把 HW+ 打回软解，
         // 又会因为"重新开解码器"卡一下）。3 是本 AAR 里 mpv 手册 §排查清单推荐值。
@@ -225,12 +289,31 @@ class MpvController(private val context: Context) {
         // 历史：2026-11-01 曾抬到 72，理由是手机上偏小；后来弹幕默认降到 48，这一项没跟着动，
         // 两边就对不上了。要调就改这个数（面板里的「字号 %」是 sub-scale 倍率，乘在这上面）。
         MPVLib.setOptionString("sub-font-size", "55")
+        // debug 包把 mpv 自己的日志写到 filesDir（2026-12-08）。
+        // 起因：Anime4K + h264 10bit 片源会整机冻屏，而这台机器的 logcat 可读窗口只有几十行，
+        // Native 侧的报错根本捞不到。只有 debuggable 包才开，release 不受影响。
+        if (isDebuggable()) {
+            MPVLib.setOptionString("log-file", File(context.filesDir, "mpv.log").absolutePath)
+            MPVLib.setOptionString("msg-level", "all=info")
+        }
         MPVLib.init()
         initialized = true
         pendingSurface?.let { surface ->
             MPVLib.attachSurface(surface)
             pendingSurface = null
         }
+    }
+
+    /**
+     * 换着色器链（2026-12-07）。空列表 = 卸载。
+     *
+     * `glsl-shaders` 是运行时属性，**即时生效、不重建 demuxer**，所以播放中切预设
+     * 不会打断播放、也不会重新缓冲（这正是把预设切换放在播放页的前提）。
+     * 分隔符是 `:`，Android 的绝对路径里没有冒号，安全。
+     */
+    fun setShaders(paths: List<String>) {
+        if (!initialized) return
+        MPVLib.setPropertyString("glsl-shaders", paths.joinToString(":"))
     }
 
     fun attach(surface: Surface) {
@@ -276,6 +359,7 @@ class MpvController(private val context: Context) {
         pendingSeek = startSec.takeIf { it > 1.0 }
         // 换集后立刻重读一次轨道，别让字幕/音轨面板显示上一集的列表
         tracksPollTick = 0
+        playStartedAt = SystemClock.elapsedRealtime()
         MPVLib.command("loadfile", url, "replace")
         // ⚠️ `loadfile` 不会重置 pause 属性：上一集播完时我们显式置过 pause=true（为了让图标正确），
         // 不清掉的话自动连播/换集进来的新文件会停在暂停态（2026-11-02 用户反馈）。
@@ -303,6 +387,7 @@ class MpvController(private val context: Context) {
         _ended.value = false
         pendingSeek = startSec.takeIf { it > 1.0 }
         tracksPollTick = 0
+        playStartedAt = SystemClock.elapsedRealtime()
         MPVLib.command("loadfile", url, "replace")
         setPaused(false)
     }
@@ -322,8 +407,7 @@ class MpvController(private val context: Context) {
     }
 
     /**
-     * 当前**实际生效**的 hwdec（`hwdec-current`）：`mediacodec` / `mediacodec-copy` / `no`。
-     *
+     * 当前**实际生效**的 hwdec（`hwdec-current`）：`mediacodec` / `mediacodec-copy` / `no`。     *
      * 降级循环要以它为准，不能以"上次设了什么"为准——自动链下设的是 `direct→copy→auto-safe`，
      * 而实际可能已经退到 copy 了，按设定值再"降一级"会原地不动。
      * 解码器重建中会返回空串，调用方需要自己兜底。
@@ -427,6 +511,14 @@ class MpvController(private val context: Context) {
 
     fun currentPosition(): Double = MPVLib.getPropertyDouble("time-pos") ?: 0.0
 
+    /** 源视频高度（像素）。Anime4K 的 4K 拦截用它——`height` 在起播前是 null，那时返回 0 */
+    fun videoHeight(): Int =
+        if (initialized) MPVLib.getPropertyInt("height") ?: 0 else 0
+
+    /** debug 包判定（mpv 日志只对 debuggable 包开，见 ensureInit） */
+    private fun isDebuggable(): Boolean =
+        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
 
     fun stop() {
         if (!initialized) return
@@ -465,10 +557,41 @@ class MpvController(private val context: Context) {
                 MPVLib.getPropertyDouble("time-pos")?.let { _position.value = it.toFloat() }
                 MPVLib.getPropertyBoolean("pause")?.let { _paused.value = it }
                 MPVLib.getPropertyBoolean("eof-reached")?.let { _ended.value = it }
+                verifyBackend()
                 if (tracksPollTick % TRACKS_EVERY_TICKS == 0) _tracks.value = readTracks()
                 tracksPollTick++
                 delay(POLL_MS)
             }
+        }
+    }
+
+    /**
+     * Anime4K 后端自检（2026-12-07）。只在开滤镜时跑，且只判定一次。
+     *
+     * 判据是 `current-gpu-context`（`command.c` 里注册的只读属性）：
+     * 期望 `androidvk`，实际若是 `android` 说明 Vulkan 没起来、被回落或压根没生效。
+     * 这个属性在 vo 建好之前是空串，所以"还没读到就再等等"，超时（10 秒，局域网起播
+     * 通常 1~2 秒）仍为空才判失败——宁可晚一点下结论，也不要在正常播放时误报。
+     */
+    private fun verifyBackend() {
+        if (!anime4k || backendVerified) return
+        val ctx = MPVLib.getPropertyString("current-gpu-context").orEmpty()
+        if (ctx.isNotEmpty()) {
+            backendVerified = true
+            if (!ctx.contains("vk")) {
+                Diag.log("anime4k: 后端自检失败 current-gpu-context=$ctx（期望 androidvk）")
+                _backendFallback.value = true
+            } else {
+                Diag.log("anime4k: 后端自检通过 current-gpu-context=$ctx hwdec=${currentHwdec()}")
+            }
+            return
+        }
+        if (playStartedAt > 0 && SystemClock.elapsedRealtime() - playStartedAt > BACKEND_CHECK_TIMEOUT_MS) {
+            backendVerified = true
+            val vo = MPVLib.getPropertyString("current-vo").orEmpty()
+            Diag.log("anime4k: 后端自检超时 current-gpu-context 为空，current-vo=$vo")
+            // vo 也是空 → 渲染后端根本没起来；vo 有值但拿不到 context → 不猜，只记日志
+            if (vo.isEmpty()) _backendFallback.value = true
         }
     }
 
