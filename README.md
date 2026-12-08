@@ -7,6 +7,7 @@
 - **完整对接飞牛影视协议**：媒体库、详情、选集、播放进度、已看标记都走飞牛自己的接口，界面参考官方客户端。
 - **ASS 特效字幕**：以 libmpv 为播放核心，内置 libass 字幕渲染，能还原字幕组的特效排版（定位、旋转、渐变等）。
 - **弹幕**：两种来源——经 NipaPlay 中转拉弹弹play，或自建 danmu_api 直连；自绘渲染引擎，支持滚动 / 顶部 / 底部、按行避让、顶部与滚动穿插占用，手动匹配可以整季批量应用。
+- **Anime4K 超分**（可选，默认关闭）：内置 Anime4K v4 与 ArtCNN 着色器，走 Vulkan 渲染后端，播放中可随时在 A / B / C / ArtCNN 之间切换，即时生效不断流。4K 片源与「软解 10bit」片源会自动跳过（详见 `DEVELOPMENT.md` §5）。
 
 ## 下载
 
@@ -50,9 +51,15 @@
 ## 致谢
 
 - [mpv](https://mpv.io/) / [mpv-android](https://github.com/mpv-android/mpv-android)
+- [bloc97/Anime4K](https://github.com/bloc97/Anime4K)：超分着色器（MIT）
+- Sirosky / Joao Chrisostomo 的 **Ani4Kv2 ArtCNN**：模型权重以 **CC BY-NC 4.0** 分发，**禁止商用**
 - [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api)：弹幕兜底数据源
 - [AimesSoft/NipaPlay-Reload](https://github.com/AimesSoft/NipaPlay-Reload)：弹弹play 中转通道
 - 思源黑体（SIL Open Font License 1.1）
+
+第三方组件的完整许可原文与修改说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+其中 ArtCNN 为**非商业**许可：本项目是个人自用的免费客户端，不含任何商业分发；
+二次分发商业版本时须移除 ArtCNN 预设。
 
 ## 许可
 
