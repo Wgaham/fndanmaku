@@ -1,7 +1,8 @@
-# 变更说明 · 1.9.0（草稿，**未发布**）
+# 变更说明 · 1.9.0
 
-> 新功能版（2026-12-08 代码完成、手测通过，尚未打 release）。
-> 版本待定：发版前 `python tools/bump_version.py minor`（`24` → `25` / `1.8.2` → `1.9.0`）。
+> 新功能版（2026-12-08 代码完成、手测通过；2026-12-10 打 release、装机）。
+> **已编译未发布**：`versionCode 25` / `versionName 1.9.0`，资产 `app-release.apk` 46.0 MiB（48,264,367 字节）。
+> 版本递增用 `python tools/bump_version.py minor`（`24` → `25` / `1.8.2` → `1.9.0`）。
 
 ## 一、新增
 
@@ -29,7 +30,7 @@
 - 信息浮窗：Anime4K 开启时隐藏「切换解码」胶囊（Vulkan 下切回硬解码+ 必然失败）。
 - 默认预设 B；打开开关时若预设停在「关闭」，自动落到 B。
 - 修复：`PlayPrefs` 加字段后，调倍速会把 Anime4K 开关重置成关闭。
-- 体积：`assets/shaders` 增加约 1 MB（ArtCNN 模型占大头）。
+- 体积：`assets/shaders` 增加约 1 MB（ArtCNN 模型占大头）；release APK 从 45.7 MB 涨到 **46.0 MB**。
 
 ---
 
